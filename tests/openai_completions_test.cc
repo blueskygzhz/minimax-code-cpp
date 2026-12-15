@@ -1,0 +1,143 @@
+#include <atomic>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "agent-runtime/openai_completions.h"
+
+namespace mcode::agent_runtime {
+namespace {
+
+using json = nlohmann::json;
+
+ModelConfig TestModel() {
+  ModelConfig model;
+  model.id = "MiniMax-M3.1-Flash";
+  model.provider_id = "minimax";
+  model.api = Api::kOpenAICompletions;
+  model.base_url = "https://api.minimax.io/v1/";
+  model.api_key = "test-key";
+  model.max_tokens = 1024;
+  return model;
+}
+
+AssistantMessage Feed(const std::vector<std::string>& data_lines,
+                      StreamCallbacks callbacks = {}) {
+  auto sink = MakeOpenAICompletionsSink(TestModel(), callbacks);
+  for (const std::string& data : data_lines) sink->OnEvent("", data);
+  return sink->Finish(200);
+}
+
+TEST(OpenAICompletionsBodyTest, ConvertsConversationAndTools) {
+  Context context;
+  context.system_prompt = "be brief";
+  context.messages.push_back(UserMessage{"read a.txt", 0});
+
+  AssistantMessage assistant;
+  assistant.content.push_back(ToolCallBlock{"call_1", "read", json{{"path", "a.txt"}}});
+  context.messages.push_back(assistant);
+  context.messages.push_back(ToolResultMessage{"call_1", "read", "hello", false, 0});
+  context.tools.push_back(ToolSpec{"read", "Read a file", json{{"type", "object"}}});
+
+  json body = BuildOpenAICompletionsBody(TestModel(), context);
+  EXPECT_EQ(body["model"], "MiniMax-M3.1-Flash");
+  EXPECT_EQ(body["stream"], true);
+  EXPECT_EQ(body["max_tokens"], 1024);
+  EXPECT_EQ(body["stream_options"]["include_usage"], true);
+
+  ASSERT_EQ(body["messages"].size(), 4u);
+  EXPECT_EQ(body["messages"][0]["role"], "system");
+  EXPECT_EQ(body["messages"][1]["role"], "user");
+  EXPECT_TRUE(body["messages"][2]["content"].is_null());
+  EXPECT_EQ(body["messages"][2]["tool_calls"][0]["id"], "call_1");
+  EXPECT_EQ(body["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"path\":\"a.txt\"}");
+  EXPECT_EQ(body["messages"][3]["role"], "tool");
+  EXPECT_EQ(body["tools"][0]["function"]["name"], "read");
+}
+
+TEST(OpenAICompletionsBodyTest, RequestUsesBearerAuthAndRelativePath) {
+  Context context;
+  HttpRequest request = BuildOpenAICompletionsRequest(TestModel(), context);
+  EXPECT_EQ(request.url, "https://api.minimax.io/v1/chat/completions");
+  bool has_auth = false;
+  for (const auto& header : request.headers) {
+    if (header.first == "Authorization") {
+      EXPECT_EQ(header.second, "Bearer test-key");
+      has_auth = true;
+    }
+  }
+  EXPECT_TRUE(has_auth);
+}
+
+TEST(OpenAICompletionsStreamTest, AssemblesTextThinkingToolCallsAndUsage) {
+  std::string text;
+  std::string thinking;
+  StreamCallbacks callbacks;
+  callbacks.on_text_delta = [&](const std::string& delta) { text += delta; };
+  callbacks.on_thinking_delta = [&](const std::string& delta) { thinking += delta; };
+
+  auto choice = [](json delta, json finish = nullptr) {
+    json item = {{"index", 0}, {"delta", std::move(delta)}};
+    if (!finish.is_null()) item["finish_reason"] = finish;
+    return json{{"choices", json::array({item})}};
+  };
+  json tool_delta_a = {{"tool_calls",
+                        json::array({{{"index", 0},
+                                      {"id", "c1"},
+                                      {"function", {{"name", "read"}, {"arguments", "{\"path\":"}}}}})}};
+  json tool_delta_b = {{"tool_calls",
+                        json::array({{{"index", 0},
+                                      {"function", {{"arguments", "\"a\"}"}}}}})}};
+  json usage = {{"choices", json::array()},
+                {"usage", {{"prompt_tokens", 10},
+                           {"completion_tokens", 5},
+                           {"total_tokens", 15},
+                           {"prompt_tokens_details", {{"cached_tokens", 2}}},
+                           {"completion_tokens_details", {{"reasoning_tokens", 3}}}}}};
+
+  AssistantMessage message = Feed({
+      choice({{"content", "Hel"}}).dump(),
+      choice({{"content", "lo"}}).dump(),
+      choice({{"reasoning_content", "think"}}).dump(),
+      choice(tool_delta_a).dump(),
+      choice(tool_delta_b, "tool_calls").dump(),
+      usage.dump(),
+      "[DONE]",
+  }, callbacks);
+  EXPECT_EQ(text, "Hello");
+  EXPECT_EQ(thinking, "think");
+  ASSERT_EQ(message.stop_reason, StopReason::kToolUse);
+  ASSERT_EQ(message.content.size(), 3u);
+  EXPECT_EQ(message.usage.input, 8);
+  EXPECT_EQ(message.usage.cache_read, 2);
+  EXPECT_EQ(message.usage.output, 5);
+  EXPECT_EQ(message.usage.reasoning, 3);
+  const auto calls = ToolCalls(message);
+  ASSERT_EQ(calls.size(), 1u);
+  EXPECT_EQ(calls[0]->id, "c1");
+  EXPECT_EQ(calls[0]->name, "read");
+  EXPECT_EQ(calls[0]->arguments["path"], "a");
+}
+
+TEST(OpenAICompletionsStreamTest, ReportsProviderErrorChunks) {
+  AssistantMessage message = Feed({"{\"error\":{\"message\":\"bad key\"}}"});
+  EXPECT_EQ(message.stop_reason, StopReason::kError);
+  EXPECT_EQ(message.error_message.value_or(""), "bad key");
+}
+
+TEST(OpenAICompletionsStreamTest, MissingFinishReasonIsAnError) {
+  AssistantMessage message = Feed({"{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}"});
+  EXPECT_EQ(message.stop_reason, StopReason::kError);
+}
+
+TEST(OpenAICompletionsStreamTest, AbortFlagStopsParsing) {
+  std::atomic<bool> abort{true};
+  StreamCallbacks callbacks;
+  callbacks.abort = &abort;
+  auto sink = MakeOpenAICompletionsSink(TestModel(), callbacks);
+  EXPECT_TRUE(sink->ShouldAbort());
+}
+
+}  // namespace
+}  // namespace mcode::agent_runtime

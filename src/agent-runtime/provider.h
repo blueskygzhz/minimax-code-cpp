@@ -1,0 +1,67 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "agent-runtime/http.h"
+#include "agent-runtime/types.h"
+
+namespace mcode::agent_runtime {
+
+enum class Api { kOpenAICompletions, kAnthropicMessages };
+
+std::string ApiName(Api api);
+std::optional<Api> ApiFromName(const std::string& name);
+
+struct ModelConfig {
+  std::string id;        // e.g. "MiniMax-M3.1-Flash"
+  std::string provider_id;  // e.g. "minimax"
+  std::string variant;   // optional "#variant" suffix
+  std::string effort;    // optional --effort level
+  Api api = Api::kOpenAICompletions;
+  std::string base_url;  // e.g. "https://api.minimax.io/v1"
+  std::string api_key;
+  std::int64_t max_tokens = 8192;
+  std::int64_t context_window = 0;
+};
+
+struct StreamCallbacks {
+  std::function<void(const std::string&)> on_text_delta;
+  std::function<void(const std::string&)> on_thinking_delta;
+  // Set by the caller (e.g. the reply loop guard) to end the stream early. The
+  // resulting message carries stop_reason kError.
+  const std::atomic<bool>* abort = nullptr;
+};
+
+class Provider {
+ public:
+  virtual ~Provider() = default;
+
+  // Streams one assistant response. Failures are reported in the returned
+  // message (stop_reason kError with error_message), never thrown.
+  virtual AssistantMessage Stream(const ModelConfig& model, const Context& context,
+                                  const StreamCallbacks& callbacks) = 0;
+};
+
+// The transport is borrowed and must outlive the provider.
+std::unique_ptr<Provider> CreateProvider(Api api, HttpTransport& transport);
+
+// Shared request pipeline used by the concrete providers: POST, decode SSE,
+// translate HTTP failures into an error AssistantMessage.
+class StreamEventSink {
+ public:
+  virtual ~StreamEventSink() = default;
+  virtual void OnEvent(const std::string& event, const std::string& data) = 0;
+  virtual AssistantMessage Finish(int http_status) = 0;
+  // True once the caller asked the stream to stop (see StreamCallbacks::abort).
+  virtual bool ShouldAbort() const { return false; }
+};
+
+AssistantMessage RunStream(HttpTransport& transport, const HttpRequest& request, Api api,
+                           const ModelConfig& model, StreamEventSink& sink);
+
+}  // namespace mcode::agent_runtime

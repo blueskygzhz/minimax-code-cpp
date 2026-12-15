@@ -1,0 +1,879 @@
+#include "local-runtime-v2/turn_service.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <thread>
+
+#include "agent-core/system_prompt.h"
+#include "agent-extension/output_limit_recovery.h"
+#include "agent-extension/context_manager.h"
+#include "agent-extension/permission.h"
+#include "agent-extension/request_media.h"
+#include "agent-extension/runaway_guard.h"
+#include "agent-extension/session_report.h"
+#include "agent-extension/skills.h"
+#include "agent-extension/miniapp.h"
+#include "agent-extension/plan_mode.h"
+#include "agent-extension/source_reference.h"
+#include "agent-extension/system_reminder.h"
+#include "agent-extension/terminal_response_recovery.h"
+#include "agent-extension/tool_output_budget.h"
+#include "agent-modules/skills/registry.h"
+#include "shared/jsonl.h"
+#include "agent-tools/builtin_tools.h"
+#include "agent-modules/context-manager/compaction.h"
+#include "agent-modules/segment-compaction/coordinator.h"
+#include "agent-modules/context-manager/manager.h"
+#include "agent-modules/context-manager/provider_budget.h"
+#include "agent-modules/context-manager/summarizer.h"
+#include "agent-modules/mcp/client.h"
+#include "agent-modules/mcp/tool.h"
+#include "agent-modules/mcp/tool_name.h"
+#include "agent-modules/plugin-hooks/coordinator.h"
+#include "agent-modules/subagent/task_tool.h"
+#include "agent-modules/system-reminder/providers.h"
+#include "agent-modules/system-reminder/registry.h"
+#include "agent-modules/session-report/llm_call_report_store.h"
+#include "agent-modules/system-reminder/service.h"
+#include "agent-tools/permission.h"
+#include "shared/uuid.h"
+
+namespace mcode::app {
+namespace ar = mcode::agent_runtime;
+namespace ac = mcode::agent_core;
+namespace plugin_hooks = mcode::agent_modules::plugin_hooks;
+namespace context_manager = mcode::agent_modules::context_manager;
+namespace mcp = mcode::agent_modules::mcp;
+namespace session_report = mcode::agent_modules::session_report;
+namespace agent_extension = mcode::agent_extension;
+namespace system_reminder = mcode::agent_modules::system_reminder;
+
+namespace {
+
+std::string ModelReferenceOf(const agent_runtime::ModelReference& reference) {
+  std::string text = reference.provider_id + "/" + reference.model_id;
+  if (!reference.variant.empty()) text += "#" + reference.variant;
+  return text;
+}
+
+RunOutcome Failed(protocol::ExecStatus status, shared::Error error) {
+  RunOutcome outcome;
+  outcome.status = status;
+  outcome.error = std::move(error);
+  return outcome;
+}
+
+protocol::ExecStatus StatusFor(const ac::TurnResult& turn) {
+  switch (turn.status) {
+    case ac::TurnStatus::kSucceeded:
+      return protocol::ExecStatus::kSucceeded;
+    case ac::TurnStatus::kTimeout:
+      return protocol::ExecStatus::kTimeout;
+    case ac::TurnStatus::kCancelled:
+      return protocol::ExecStatus::kCancelled;
+    case ac::TurnStatus::kLimitExceeded:
+      return protocol::ExecStatus::kLimitExceeded;
+    case ac::TurnStatus::kFailed:
+      break;
+  }
+  return protocol::ExecStatus::kFailed;
+}
+
+}  // namespace
+
+TurnService::TurnService(config::Config config, SessionStore& store)
+    : config_(std::move(config)),
+      store_(store),
+      background_(std::make_shared<agent_modules::background_task::Manager>()) {
+  provider_factory_ = [this](agent_runtime::Api api) -> std::unique_ptr<ar::Provider> {
+    if (!transport_) transport_ = ar::CreateHttplibTransport();
+    return ar::CreateProvider(api, *transport_);
+  };
+}
+
+TurnService::~TurnService() = default;
+
+void TurnService::UpdateSegmentSinks(const TurnRequest& request) {
+  if (!request.on_segment_trace && !request.on_segment_metric && !request.on_segment_idle) return;
+  auto sinks = std::make_shared<SegmentSinks>(*std::atomic_load(&segment_sinks_));
+  if (request.on_segment_trace) sinks->trace = request.on_segment_trace;
+  if (request.on_segment_metric) sinks->metric = request.on_segment_metric;
+  if (request.on_segment_idle) sinks->idle = request.on_segment_idle;
+  std::atomic_store(&segment_sinks_, std::shared_ptr<const SegmentSinks>(std::move(sinks)));
+}
+
+std::shared_ptr<agent_modules::segment_compaction::SegmentCompactionCoordinator> TurnService::Segment(
+    const TurnRequest& request) {
+  UpdateSegmentSinks(request);
+  if (segment_) return segment_;
+  agent_modules::segment_compaction::CoordinatorOptions options =
+      request.segment_options.value_or(agent_modules::segment_compaction::CoordinatorOptions{});
+  // The sinks stay the service's: a later Run of this process may replace them.
+  options.trace = [this](const agent_modules::segment_compaction::SegmentTraceEvent& event) {
+    const std::shared_ptr<const SegmentSinks> sinks = std::atomic_load(&segment_sinks_);
+    if (sinks && sinks->trace) sinks->trace(event);
+  };
+  options.metric = [this](const agent_modules::segment_compaction::SegmentMetricEvent& event) {
+    const std::shared_ptr<const SegmentSinks> sinks = std::atomic_load(&segment_sinks_);
+    if (sinks && sinks->metric) sinks->metric(event);
+  };
+  options.idle_trace = [this](const agent_modules::segment_compaction::SegmentIdleEvent& event) {
+    const std::shared_ptr<const SegmentSinks> sinks = std::atomic_load(&segment_sinks_);
+    if (sinks && sinks->idle) sinks->idle(event);
+  };
+  segment_ = std::make_shared<agent_modules::segment_compaction::SegmentCompactionCoordinator>(
+      std::move(options));
+  return segment_;
+}
+
+RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::TurnEvents& events,
+                                          const std::atomic<bool>* cancel) {
+  // A Session command streams no Turn events; the profile's own sinks carry its trace.
+  (void)events;
+  const auto started = std::chrono::steady_clock::now();
+  RunOutcome outcome;
+  outcome.ids.run_id = shared::NewUuid();
+  outcome.ids.turn_id = shared::NewUuid();
+  outcome.model_reference = ModelReferenceOf(request.model);
+  auto finish = [&](RunOutcome result) {
+    if (result.ids.run_id.empty()) result.ids.run_id = outcome.ids.run_id;
+    if (result.ids.turn_id.empty()) result.ids.turn_id = outcome.ids.turn_id;
+    if (result.ids.session_id.empty()) result.ids.session_id = outcome.ids.session_id;
+    if (result.session.session_id.empty()) result.session.session_id = result.ids.session_id;
+    result.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    return result;
+  };
+
+  // --- Session ---------------------------------------------------------------
+  // A Session command changes an existing Session: there is nothing to reset or compact without one.
+  protocol::SessionMetadata session;
+  std::string error;
+  if (request.session_id) {
+    if (!store_.Load(*request.session_id, session, error)) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kConfig, "NOT_FOUND", error,
+                                         false}));
+    }
+  } else {
+    std::optional<protocol::SessionMetadata> latest = store_.FindLatest(request.workspace, error);
+    if (!latest) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kConfig, "NOT_FOUND",
+                                         error.empty() ? "no Session to act on" : error, false}));
+    }
+    session = *latest;
+  }
+  outcome.ids.session_id = session.session_id;
+  outcome.session = session;
+  outcome.resumed = true;
+  if (request.on_started) request.on_started(outcome.ids, true);
+
+  if (!request.segment_profile && request.command != SessionCommand::kCheckIdle) {
+    // The reset and the manual compaction belong to the segment profile (spec 12, context reset
+    // spec 4); without it the reference's requestCompaction reports the default compactor's own
+    // behaviour, which this port does not run outside a Turn.
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kConfig, "NOTHING_TO_COMPACT",
+                                       "the segment context profile is off for this Session.",
+                                       false}));
+  }
+  if (request.command == SessionCommand::kCheckIdle) {
+    // The host polls: the reference's own timer is not ported (idle-trace.ts scheduleIdleTrace).
+    if (!segment_) {
+      // Nothing ran in this process, so nothing can be idle.
+      outcome.status = protocol::ExecStatus::kSucceeded;
+      return finish(outcome);
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(std::max<std::int64_t>(0, request.idle_timeout_ms));
+    for (;;) {
+      if (cancel != nullptr && cancel->load()) break;
+      segment_->CheckIdle(session.session_id);
+      if (std::chrono::steady_clock::now() >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    outcome.status = protocol::ExecStatus::kSucceeded;
+    return finish(outcome);
+  }
+
+  // --- Model and tools (the profile's lines read both) -----------------------
+  ar::ModelResolution resolution;
+  if (!ar::ResolveModelConfig(config_, request.model, request.max_tokens, resolution, error)) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kConfig, "INVALID_MODEL", error,
+                                       false}));
+  }
+  ar::ModelConfig model = resolution.model;
+  model.effort = request.effort;
+  std::unique_ptr<ar::Provider> provider = provider_factory_(model.api);
+  if (!provider) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kInternal, "PROVIDER_UNAVAILABLE",
+                                       "cannot create the model provider.", false}));
+  }
+  ac::ToolRegistry tools;
+  agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id);
+
+  ar::Context context;
+  context.messages = store_.LoadLedger(session, error);
+  ac::SystemPromptOptions prompt_options;
+  prompt_options.mode = request.prompt_mode;
+  prompt_options.workspace = request.workspace;
+  prompt_options.model_reference = outcome.model_reference;
+  prompt_options.replace = request.system_prompt;
+  prompt_options.append = request.append_system_prompt;
+  context.system_prompt = ac::BuildSystemPrompt(prompt_options);
+  context.tools = tools.Specs();
+
+  auto segment = Segment(request);
+  agent_modules::segment_compaction::SegmentCall call;
+  call.session_id = session.session_id;
+  call.turn_id = outcome.ids.turn_id;
+  call.context = &context;
+  call.route = agent_modules::segment_compaction::SegmentRoute{model, std::move(provider)};
+  call.cancel = cancel;
+
+  if (request.command == SessionCommand::kResetContext) {
+    // A user's context reset (context reset spec 4 to 7): the history becomes one handoff header.
+    const std::vector<ar::Message> before = context.messages;
+    const agent_modules::segment_compaction::ContextReset reset =
+        segment->ResetContext(call, std::nullopt);
+    std::vector<app::CompactionReplacement> replacements;
+    app::CompactionReplacement record;
+    record.replacement_id = shared::NewUuid();
+    record.strategy_version = context_manager::Defaults().strategy_version;
+    if (!reset.messages.empty()) {
+      if (const auto* header = std::get_if<ar::UserMessage>(&reset.messages.front())) {
+        record.summary = header->text;
+      }
+    }
+    record.compacted_messages = static_cast<std::int64_t>(before.size());
+    record.kept_messages = 0;
+    record.first_kept_index = static_cast<std::int64_t>(before.size());
+    record.tokens_before = reset.tokens_before;
+    record.tokens_after = reset.tokens_after;
+    record.pre_image = before;
+    replacements.push_back(std::move(record));
+    if (!store_.ReplaceLedger(session, reset.messages, replacements, error)) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE", error,
+                                         false}));
+    }
+    outcome.status = protocol::ExecStatus::kSucceeded;
+    return finish(outcome);
+  }
+
+  // kCompact: the whole active history rebuilt at once (spec 12).
+  const std::size_t expected = context.messages.size();
+  const std::vector<ar::Message> before = context.messages;
+  const std::optional<agent_modules::segment_compaction::ManualCompaction> manual =
+      segment->CompactManual(call, expected);
+  if (!manual) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kRuntime, "NOTHING_TO_COMPACT",
+                                       "no compaction is needed for this conversation yet.",
+                                       false}));
+  }
+  std::vector<app::CompactionReplacement> replacements;
+  app::CompactionReplacement record;
+  record.replacement_id = shared::NewUuid();
+  record.strategy_version = context_manager::Defaults().strategy_version;
+  if (!manual->messages.empty()) {
+    if (const auto* summary = std::get_if<ar::UserMessage>(&manual->messages.front())) {
+      record.summary = summary->text;
+    }
+  }
+  record.compacted_messages = static_cast<std::int64_t>(before.size());
+  record.kept_messages = 0;
+  record.first_kept_index = static_cast<std::int64_t>(before.size());
+  record.tokens_before = manual->tokens_before;
+  record.tokens_after = manual->tokens_after;
+  record.pre_image = before;
+  replacements.push_back(std::move(record));
+  if (!store_.ReplaceLedger(session, manual->messages, replacements, error)) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE", error,
+                                       false}));
+  }
+  outcome.status = protocol::ExecStatus::kSucceeded;
+  return finish(outcome);
+}
+
+RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& events,
+                            const std::atomic<bool>* cancel) {
+  const auto started = std::chrono::steady_clock::now();
+
+  RunOutcome outcome;
+  outcome.ids.run_id = shared::NewUuid();
+  outcome.ids.turn_id = shared::NewUuid();
+  outcome.model_reference = ModelReferenceOf(request.model);
+
+  // Early failures still report the Run's ids so the event stream and the ACP
+  // `_meta` turn facts stay identifiable.
+  auto finish = [&](RunOutcome result) {
+    if (result.ids.run_id.empty()) result.ids.run_id = outcome.ids.run_id;
+    if (result.ids.turn_id.empty()) result.ids.turn_id = outcome.ids.turn_id;
+    if (result.ids.session_id.empty()) result.ids.session_id = outcome.ids.session_id;
+    if (result.session.session_id.empty()) result.session.session_id = result.ids.session_id;
+    result.duration_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+    return result;
+  };
+
+  // --- Session ---------------------------------------------------------------
+  protocol::SessionMetadata session;
+  std::string error;
+  if (request.session_id) {
+    if (!store_.Load(*request.session_id, session, error)) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kConfig, "NOT_FOUND", error,
+                                         false}));
+    }
+    outcome.resumed = true;
+  } else if (request.continue_session) {
+    std::optional<protocol::SessionMetadata> latest = store_.FindLatest(request.workspace, error);
+    if (latest) {
+      session = *latest;
+      outcome.resumed = true;
+    }
+  }
+  if (session.session_id.empty()) {
+    session.session_id = shared::NewUuid();
+    session.workspace_dir = request.workspace.string();
+    session.kind = protocol::SessionKind::kConversation;
+    session.type = protocol::SessionTypeView::kRoot;
+    session.context_mode = request.context_mode;
+    session.prompt_mode = request.prompt_mode;
+    session.created_at_ms = ar::NowMillis();
+    session.updated_at_ms = session.created_at_ms;
+    session.title = request.prompt.size() > 60 ? request.prompt.substr(0, 60) : request.prompt;
+    session.model.provider_id = request.model.provider_id;
+    session.model.model_id = request.model.model_id;
+    session.model.variant = request.model.variant;
+    if (!store_.Create(session, error)) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kInternal, "SESSION_CREATE",
+                                         error, false}));
+    }
+  }
+  outcome.ids.session_id = session.session_id;
+  outcome.session = session;
+  if (request.on_started) request.on_started(outcome.ids, outcome.resumed);
+
+  // --- Model -----------------------------------------------------------------
+  ar::ModelResolution resolution;
+  if (!ar::ResolveModelConfig(config_, request.model, request.max_tokens, resolution, error)) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kConfig, "INVALID_MODEL", error,
+                                       false}));
+  }
+  ar::ModelConfig model = resolution.model;
+  model.effort = request.effort;
+  if (!request.effort.empty() && !ar::ValidateEffort(resolution.spec, outcome.model_reference,
+                                                     request.effort, error)) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kConfig, "INVALID_EFFORT", error,
+                                       false}));
+  }
+  if (model.api_key.empty()) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kConfig, "NO_API_KEY",
+                                       "no API key. Set MINIMAX_API_KEY or configure the "
+                                       "provider in config.yaml.",
+                                       false}));
+  }
+
+  // --- Context ---------------------------------------------------------------
+  ar::Context context;
+  context.messages = store_.LoadLedger(session, error);
+
+  plugin_hooks::Coordinator hooks(config_.hooks);
+  if (!hooks.empty()) {
+    hooks.Run(protocol::HookEvent::kSessionStart, "",
+              plugin_hooks::Payload(protocol::HookEvent::kSessionStart, session.session_id, "",
+                                    nlohmann::json(), nlohmann::json(), ""),
+              request.workspace);
+    plugin_hooks::Outcome submitted = hooks.Run(
+        protocol::HookEvent::kUserPromptSubmit, "",
+        plugin_hooks::Payload(protocol::HookEvent::kUserPromptSubmit, session.session_id, "",
+                              nlohmann::json(), nlohmann::json(), request.prompt),
+        request.workspace);
+    if (submitted.blocked) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kRuntime, "HOOK_BLOCKED",
+                                         submitted.reason, false}));
+    }
+    if (!submitted.additional_context.empty()) {
+      context.messages.push_back(ar::UserMessage{submitted.additional_context, ar::NowMillis()});
+    }
+  }
+
+  ac::SystemPromptOptions prompt_options;
+  prompt_options.mode = request.prompt_mode;
+  prompt_options.workspace = request.workspace;
+  prompt_options.model_reference = outcome.model_reference;
+  prompt_options.replace = request.system_prompt;
+  prompt_options.append = request.append_system_prompt;
+  context.system_prompt = ac::BuildSystemPrompt(prompt_options);
+
+  context.messages.push_back(ar::UserMessage{request.prompt, ar::NowMillis()});
+  const std::size_t initial_messages = context.messages.size() - 1;
+  if (!store_.AppendDisplay(session, "user", request.prompt, error)) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE", error,
+                                       false}));
+  }
+
+  // --- Tools, permission, turn ----------------------------------------------
+  ac::ToolRegistry tools;
+  agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id);
+  // Delegation (packages/agent-tools/src/desktop/local-task.ts): the child Agent
+  // belongs to this Session and reports back into this Turn. task_query,
+  // task_output, task_stop and task_append address the handle it leaves behind.
+  if (request.subagent != nullptr) {
+    tools.Add(agent_modules::subagent::MakeTaskTool(request.subagent, session.session_id, cancel));
+    for (std::unique_ptr<ac::Tool>& tool : agent_modules::subagent::MakeTaskControlTools(
+             request.subagent, session.session_id, cancel)) {
+      tools.Add(std::move(tool));
+    }
+  }
+  // --- MCP servers -----------------------------------------------------------
+  std::vector<std::shared_ptr<mcp::StdioClient>> mcp_clients;
+  // Run servers overlay the configured ones; a same-name Run server replaces the configured one.
+  std::vector<config::McpServerConfig> mcp_servers;
+  for (const config::McpServerConfig& server : config_.mcp_servers) {
+    const bool replaced = std::any_of(
+        request.session_mcp_servers.begin(), request.session_mcp_servers.end(),
+        [&server](const config::McpServerConfig& run) { return run.name == server.name; });
+    if (!replaced) mcp_servers.push_back(server);
+  }
+  mcp_servers.insert(mcp_servers.end(), request.session_mcp_servers.begin(),
+                     request.session_mcp_servers.end());
+  for (const config::McpServerConfig& server : mcp_servers) {
+    auto client = std::make_shared<mcp::StdioClient>();
+    mcp::ServerConfig settings;
+    settings.name = server.name;
+    settings.command = server.command;
+    settings.args = server.args;
+    settings.env = server.env;
+    settings.cwd = server.cwd;
+    settings.timeout_ms = server.timeout_seconds * 1000;
+    std::string mcp_error;
+    if (server.command.empty()) {
+      // Only stdio servers can be started; an HTTP or SSE server has no command.
+      if (events.on_warning) {
+        events.on_warning("MCP server \"" + server.name +
+                          "\" failed: only stdio servers can be started by this build.");
+      }
+      continue;
+    }
+    if (!client->Start(settings, mcp_error) || !client->Initialize(mcp_error)) {
+      if (events.on_warning) {
+        events.on_warning("MCP server \"" + server.name + "\" failed: " + mcp_error);
+      }
+      continue;
+    }
+    std::vector<mcp::ToolDefinition> definitions;
+    if (!client->ListTools(definitions, mcp_error)) {
+      if (events.on_warning) {
+        events.on_warning("MCP server \"" + server.name + "\" failed: " + mcp_error);
+      }
+      continue;
+    }
+    for (const mcp::ToolDefinition& definition : definitions) {
+      std::string runtime_name;
+      try {
+        runtime_name = mcp::BuildToolName(server.name, definition.name);
+      } catch (const std::exception&) {
+        continue;
+      }
+      tools.Add(std::make_unique<mcp::ServerTool>(client, runtime_name, definition));
+    }
+    mcp_clients.push_back(std::move(client));
+  }
+
+  const std::filesystem::path data_dir = store_.paths().root.parent_path();
+  agent_tools::PermissionGate gate(request.permission, request.workspace, data_dir,
+                                   session.session_id);
+
+  std::unique_ptr<ar::Provider> provider = provider_factory_(model.api);
+  if (!provider) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kInternal, "PROVIDER_UNAVAILABLE",
+                                       "cannot create the model provider.", false}));
+  }
+
+  // --- Extensions (packages/agent-extension) --------------------------------
+  const app::SessionPaths paths = store_.PathsFor(session);
+  session_report::LlmCallReportStore reports(paths.dir, paths.dir / "snapshots");
+
+  // The configured output budget drives the compaction trigger; the dynamic
+  // budget is resolved per model call below and never replaces it here.
+  const std::int64_t configured_max_tokens = model.max_tokens;
+
+  agent_extension::ExtensionSet extensions;
+  // Host extensions first; the harness defaults follow them (see the end of this block).
+  std::vector<agent_extension::AgentExtension> host_extensions;
+  std::vector<agent_extension::AgentExtension> default_extensions;
+  agent_extension::TurnCtx turn_ctx;
+  turn_ctx.session_id = session.session_id;
+  turn_ctx.turn_id = outcome.ids.turn_id;
+  turn_ctx.workspace_dir = request.workspace.string();
+  turn_ctx.user_input = request.prompt;
+  turn_ctx.plan = session.interaction_mode == protocol::SessionInteractionModeView::kPlan;
+
+  // Session report: the prepared-call evidence store.
+  agent_extension::SessionReportExtensionOptions report_options;
+  report_options.reports = &reports;
+  host_extensions.push_back(agent_extension::SessionReportExtension(report_options));
+
+  // System reminder: one aggregated block per Turn, assembled from the service.
+  system_reminder::SessionInfo reminder_session;
+  reminder_session.session_id = session.session_id;
+  reminder_session.workspace_dir = request.workspace.string();
+  reminder_session.permission_mode = protocol::PermissionModeName(request.permission);
+  reminder_session.context_mode = protocol::ContextModeName(request.context_mode);
+  system_reminder::Registry reminder_registry;
+  reminder_registry.Append("workspace", system_reminder::WorkspaceProvider());
+  auto reminder_service = std::make_shared<system_reminder::Service>(std::move(reminder_registry));
+  host_extensions.push_back(agent_extension::SystemReminderExtension(
+      agent_extension::SystemReminderExtensionOptions{
+          reminder_service.get(),
+          [reminder_session, prompt = request.prompt](const agent_extension::TurnCtx&)
+              -> std::optional<system_reminder::ReminderInput> {
+            return system_reminder::ReminderInput{reminder_session, 1, prompt};
+          }}));
+
+  // Skills: catalog in the system prompt.
+  agent_modules::skills::Registry skills_registry(
+      {{"project", agent_modules::skills::SourceKind::kProject, request.workspace / ".minimax", 0},
+       {"workspace", agent_modules::skills::SourceKind::kWorkspace, request.workspace / ".claude", 0},
+       {"global", agent_modules::skills::SourceKind::kGlobal, data_dir, 0}});
+  skills_registry.Refresh();
+  agent_extension::SkillsExtensionOptions skills_options;
+  skills_options.registry = &skills_registry;
+  skills_options.header = std::string("<available_skills>");
+  // The description budget follows the model's window (reference: contextWindowTokens).
+  skills_options.render.context_window_tokens = model.context_window;
+  host_extensions.push_back(agent_extension::SkillsExtension(skills_options));
+
+  // Permission: rules and checkers, unless the host supplies its own gate (ACP).
+  // A headless Run cannot prompt, so an ASK decision fails closed with the
+  // refusal text the exec host has always shown.
+  if (!request.authorize) {
+    agent_extension::PermissionExtensionOptions permission_options;
+    permission_options.decide = [&gate](const agent_extension::PermissionToolCallSummary& summary) {
+      agent_core::ToolDefinition definition;
+      definition.name = summary.tool_name;
+      return gate.Check(definition, summary.input);
+    };
+    permission_options.format_reason =
+        [](const agent_modules::permission::Decision& decision,
+           const agent_extension::PermissionToolCallSummary&) {
+          if (decision.behavior == agent_modules::permission::Behavior::kAsk) {
+            return agent_modules::permission::AskRefusal(decision);
+          }
+          return "Permission denied: " + decision.reason;
+        };
+    host_extensions.push_back(agent_extension::PermissionExtension(permission_options));
+  }
+
+  // Context manager: compact the history before a call that would exceed the
+  // window, and force compaction once a provider rejected the request for size.
+  auto compacting = std::make_shared<bool>(false);
+  // One record per compaction of this Turn, in order (archive-plan.ts replacements).
+  std::vector<app::CompactionReplacement> replacements;
+  agent_extension::ContextManagerExtensionOptions context_options;
+  context_options.context_window = model.context_window;
+  context_options.per_turn_max_tokens = configured_max_tokens;
+  context_options.settings = context_manager::Defaults();
+  context_options.on_compacted =
+      [&replacements](const agent_extension::TurnCtx&,
+                      const context_manager::CheckpointDecision& decision,
+                      const std::vector<ar::Message>& before) {
+        app::CompactionReplacement record;
+        record.replacement_id = shared::NewUuid();
+        record.strategy_version = context_manager::Defaults().strategy_version;
+        if (!decision.messages.empty()) {
+          if (const auto* summary = std::get_if<ar::UserMessage>(&decision.messages.front())) {
+            record.summary = summary->text;
+          }
+        }
+        record.compacted_messages = static_cast<std::int64_t>(before.size());
+        record.kept_messages = 0;
+        record.first_kept_index = static_cast<std::int64_t>(before.size());
+        record.tokens_before = decision.tokens_before;
+        record.tokens_after = decision.tokens_after;
+        record.pre_image = before;
+        replacements.push_back(std::move(record));
+      };
+  context_options.model_id = model.id;
+  context_options.summarize =
+      agent_modules::context_manager::MakeModelSummaryGenerator(*provider, model);
+  // The forced compaction of a media-rejection recovery is one-shot: reading it
+  // clears it, so later calls of the Turn compact only past the trigger.
+  context_options.recovery = [compacting](const agent_extension::TurnCtx&) {
+    const bool forced = *compacting;
+    *compacting = false;
+    return forced;
+  };
+  std::optional<agent_modules::segment_compaction::SegmentRoute> segment_route;
+  // Segment profile (spec 10, 11): asked before the built-in checkpoint, which then runs only
+  // where the profile hands over. Its provider is a second instance: a background rebuild may
+  // outlive this Run's own provider.
+  if (request.segment_profile) {
+    std::shared_ptr<ar::Provider> segment_provider = provider_factory_(model.api);
+    if (segment_provider) {
+      const std::shared_ptr<agent_modules::segment_compaction::SegmentCompactionCoordinator>
+          coordinator = Segment(request);
+      segment_route = agent_modules::segment_compaction::SegmentRoute{model, segment_provider};
+      context_options.segment =
+          [coordinator, route = *segment_route, cancel](
+              const agent_extension::BeforeLlmCallInput& input, bool recovery) {
+            agent_modules::segment_compaction::SegmentCall call;
+            call.session_id = input.turn.session_id;
+            call.turn_id = input.turn.turn_id;
+            call.context = input.context;
+            call.route = route;
+            call.recovery = recovery;
+            call.cancel = cancel;
+            return coordinator->BeforeLlm(call);
+          };
+      // onTurnFailing (spec 3.4): a resend repeats the failed request as it was; a rebuild sets the
+      // recovery flag the Turn's next call reads, so that call makes the emergency rebuild.
+      context_options.turn_failure =
+          [coordinator, compacting, cancel](
+              const agent_extension::TurnFailureEvent& event) {
+            agent_modules::segment_compaction::SegmentFailure failure;
+            failure.session_id = event.turn.session_id;
+            failure.turn_id = event.turn.turn_id;
+            failure.message = event.message;
+            failure.cancel = cancel;
+            failure.recoverable = event.recoverable;
+            failure.reason = event.reason;
+            // A response the host's own hook rejected carries no provider status; only a provider
+            // error can be a transport failure (HTTP status 0 = no status line), and a reply the
+            // loop guard stopped is the stream layer's, not the transport's.
+            failure.transport_failure =
+                event.kind == agent_extension::TurnFailureReasonKind::kProviderError &&
+                !event.stream_layer_failure && event.message != nullptr &&
+                event.message->http_status == 0;
+            switch (event.kind) {
+              case agent_extension::TurnFailureReasonKind::kProviderError:
+                failure.kind =
+                    agent_modules::segment_compaction::SegmentFailureKind::kProviderError;
+                break;
+              case agent_extension::TurnFailureReasonKind::kResponseRejected:
+                failure.kind =
+                    agent_modules::segment_compaction::SegmentFailureKind::kResponseRejected;
+                break;
+              case agent_extension::TurnFailureReasonKind::kHookError:
+                failure.kind = agent_modules::segment_compaction::SegmentFailureKind::kHookError;
+                break;
+            }
+            switch (coordinator->OnTurnFailure(failure)) {
+              case agent_modules::segment_compaction::SegmentCompactionCoordinator::FailureAction::
+                  kResend:
+                return agent_extension::TurnFailureDecision::Recover("bunny_resend", true);
+              case agent_modules::segment_compaction::SegmentCompactionCoordinator::FailureAction::
+                  kRebuild:
+                *compacting = true;
+                return agent_extension::TurnFailureDecision::Recover("bunny_emergency_rebuild",
+                                                                     false);
+              case agent_modules::segment_compaction::SegmentCompactionCoordinator::FailureAction::
+                  kRestore:
+                return agent_extension::TurnFailureDecision::Restore();
+              case agent_modules::segment_compaction::SegmentCompactionCoordinator::FailureAction::
+                  kContinue:
+                break;
+            }
+            return agent_extension::TurnFailureDecision::Continue();
+          };
+    }
+  }
+  host_extensions.push_back(agent_extension::ContextManagerExtension(std::move(context_options)));
+
+  // Plan Mode: guidance, lifecycle tools and the per-turn reminder. The headless
+  // host has no review surface that would answer EnterPlanMode/ExitPlanMode, so
+  // entry is off and no lifecycle action is supplied (the tools stay hidden).
+  agent_extension::PlanModeExtensionOptions plan;
+  plan.agent_entry_enabled = [] { return false; };
+  host_extensions.push_back(agent_extension::PlanModeExtension(std::move(plan)));
+
+  // wrap_up is not mounted: the reference's wrapUpExtension is a Host product
+  // module, and local-runtime-v2 does not install it (services.ts normalExtensions).
+
+  // Source references are not mounted: the reference's createRuntimeSourceReferenceExtension
+  // sits behind isLocalSourceProvenanceEnabled, which is false in every environment.
+
+  // Runaway guard is a host extension. The harness defaults, in the reference's
+  // order (default-extensions.ts): output-limit recovery, request media, tool output budget.
+  host_extensions.push_back(
+      agent_extension::RunawayGuardExtension(agent_extension::RunawayGuardExtensionOptions{}));
+  default_extensions.push_back(agent_extension::OutputLimitRecoveryExtension(
+      agent_extension::OutputLimitRecoveryExtensionOptions{}));
+  agent_extension::RequestMediaExtensionOptions media;
+  media.recovery = compacting;
+  default_extensions.push_back(agent_extension::RequestMediaExtension(media));
+
+  // Tool output budget: artifacts land in the session's reports directory.
+  const std::filesystem::path artifact_dir = paths.dir / "reports" / "tool-output";
+  const auto write_artifact = [artifact_dir](const agent_extension::ToolOutputArtifactInput& input)
+      -> std::optional<agent_extension::ToolOutputArtifact> {
+    std::error_code ec;
+    std::filesystem::create_directories(artifact_dir, ec);
+    if (ec) return std::nullopt;
+    std::string name = input.tool_call_id.empty() ? "tool" : input.tool_call_id;
+    if (!input.part.empty()) name += "-" + input.part;
+    for (char& c : name) {
+      if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_') c = '_';
+    }
+    const std::filesystem::path file = artifact_dir / (name + ".txt");
+    std::string write_error;
+    if (!shared::WriteFileAtomic(file, input.text, write_error)) return std::nullopt;
+    agent_extension::ToolOutputArtifact artifact;
+    artifact.reference = "file:" + file.string();
+    return artifact;
+  };
+  // web_search pages are bounded before the generic budget measures the result.
+  agent_extension::WebSearchContentBudgetExtensionOptions web_search;
+  web_search.write_artifact = write_artifact;
+  host_extensions.push_back(agent_extension::WebSearchContentBudgetExtension(web_search));
+  agent_extension::ToolOutputBudgetExtensionOptions budget;
+  budget.max_inline_bytes = 64 * 1024;  // TOOL_RESULT_COMPACTION_DEFAULTS.maxInlineKiB
+  budget.fallback_preview_bytes = 2048;
+  budget.write_artifact = write_artifact;
+  default_extensions.push_back(agent_extension::ToolOutputBudgetExtension(budget));
+  for (agent_extension::AgentExtension& extension :
+       agent_extension::WithDefaultExtensions(std::move(host_extensions),
+                                              std::move(default_extensions))) {
+    extensions.Add(std::move(extension));
+  }
+
+  // Extensions may project per-turn tools (EnterPlanMode / ExitPlanMode, wrap_up).
+  for (std::unique_ptr<agent_core::Tool>& tool : extensions.Tools(turn_ctx)) {
+    tools.Add(std::move(tool));
+  }
+
+  // Assembly: system-prompt contributions append to the identity prompt, and
+  // each reminder provider adds one `<system-reminder>` block ahead of the prompt.
+  const std::string extension_prompt = extensions.SystemPrompt(turn_ctx);
+  if (!extension_prompt.empty()) {
+    context.system_prompt += (context.system_prompt.empty() ? "" : "\n\n") + extension_prompt;
+  }
+  std::size_t prompt_index = context.messages.size() - 1;
+  for (const agent_extension::Reminder& reminder : extensions.Reminders(turn_ctx)) {
+    context.messages.insert(context.messages.begin() + static_cast<std::ptrdiff_t>(prompt_index),
+                            ar::UserMessage{reminder.content, ar::NowMillis()});
+    ++prompt_index;
+  }
+
+  ac::TurnOptions turn_options;
+  turn_options.max_steps = request.max_steps;
+  turn_options.cancel = cancel;
+  turn_options.session_id = session.session_id;
+  turn_options.cwd = request.workspace;
+  turn_options.hooks = &hooks;
+  turn_options.extensions = &extensions;
+  const std::int64_t window = model.context_window;
+  turn_options.resolve_output_budget = [model, window, configured_max_tokens](
+                                           const ar::Context& call_context) {
+    const context_manager::CallBudget budget = context_manager::ResolveCallBudget(
+        call_context, model, window, configured_max_tokens, context_manager::Defaults());
+    return ac::CallOutputBudget{budget.max_tokens, budget.disable_reasoning};
+  };
+  turn_options.turn_id = outcome.ids.turn_id;
+  turn_options.take_steering = request.take_steering;
+  // Without a host gate, the permission extension above decides every call.
+  turn_options.authorize = request.authorize;
+  if (request.timeout_ms) {
+    turn_options.deadline_ms = ar::NowMillis() + *request.timeout_ms;
+  }
+
+  ac::TurnResult turn =
+      ac::RunTurn(*provider, model, context, tools, events, turn_options);
+  // The Turn ended: the segment profile looks at the history it left (spec 11.1).
+  if (segment_ && segment_route) {
+    agent_modules::segment_compaction::SegmentCall ended;
+    ended.session_id = session.session_id;
+    ended.turn_id = outcome.ids.turn_id;
+    ended.context = &context;
+    ended.route = *segment_route;
+    ended.turn_completed = turn.status == ac::TurnStatus::kSucceeded;
+    segment_->EndTurn(ended);
+  }
+
+  // --- Persist ---------------------------------------------------------------
+  // Turn-local reminders are runtime input, not conversation history.
+  std::vector<ar::Message> produced;
+  if (!replacements.empty()) {
+    // The replaced history is the ledger now: keep everything but the turn-local reminders.
+    for (const ar::Message& message : context.messages) {
+      if (const auto* user = std::get_if<ar::UserMessage>(&message)) {
+        if (user->text.rfind("<system-reminder>", 0) == 0) continue;
+      }
+      produced.push_back(message);
+    }
+    if (!store_.ReplaceLedger(session, produced, replacements, error)) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE",
+                                         error, false}));
+    }
+  } else {
+    for (std::size_t i = initial_messages; i < context.messages.size(); ++i) {
+      const ar::Message& message = context.messages[i];
+      if (const auto* user = std::get_if<ar::UserMessage>(&message)) {
+        if (user->text.rfind("<system-reminder>", 0) == 0) continue;
+      }
+      produced.push_back(message);
+    }
+    if (!store_.AppendLedger(session, produced, error)) {
+      return finish(Failed(protocol::ExecStatus::kFailed,
+                           shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE",
+                                         error, false}));
+    }
+  }
+  if (!turn.final_text.empty()) {
+    store_.AppendDisplay(session, "assistant", turn.final_text, error);
+  }
+
+  session.updated_at_ms = ar::NowMillis();
+  session.model.provider_id = request.model.provider_id;
+  session.model.model_id = request.model.model_id;
+  session.model.variant = request.model.variant;
+  if (turn.status == ac::TurnStatus::kSucceeded) {
+    session.status = protocol::SessionStatusView::kIdle;
+  } else if (turn.status == ac::TurnStatus::kCancelled) {
+    session.status = protocol::SessionStatusView::kAbort;
+  } else {
+    session.status = protocol::SessionStatusView::kError;
+  }
+  session.activity = protocol::SessionActivityState::kIdle;
+  store_.SaveMetadata(session, error);
+  outcome.session = session;
+
+  if (!hooks.empty()) {
+    hooks.Run(protocol::HookEvent::kMessageComplete, "",
+              plugin_hooks::Payload(protocol::HookEvent::kMessageComplete, session.session_id, "",
+                                    nlohmann::json(), nlohmann::json(), turn.final_text),
+              request.workspace);
+    hooks.Run(protocol::HookEvent::kSessionEnd, "",
+              plugin_hooks::Payload(protocol::HookEvent::kSessionEnd, session.session_id, "",
+                                    nlohmann::json(), nlohmann::json(), ""),
+              request.workspace);
+  }
+
+  outcome.status = StatusFor(turn);
+  outcome.answer = turn.final_text;
+  outcome.usage = turn.usage;
+  outcome.steps = turn.steps;
+  outcome.retries = turn.retries;
+  outcome.error = turn.error;
+  return finish(outcome);
+}
+
+}  // namespace mcode::app

@@ -1,0 +1,480 @@
+#include "agent-core/turn_runner.h"
+
+#include <algorithm>
+#include <chrono>
+#include <optional>
+#include <thread>
+
+#include "agent-core/loop_guard.h"
+
+namespace mcode::agent_core {
+namespace fs = std::filesystem;
+namespace ar = mcode::agent_runtime;
+namespace plugin_hooks = mcode::agent_modules::plugin_hooks;
+
+namespace {
+
+// Hook answers can add context or surface a warning; neither may block the turn.
+void ApplyHookSideEffects(const plugin_hooks::Outcome& outcome, const TurnEvents& events,
+                          ar::Context* context) {
+  if (!outcome.additional_context.empty()) {
+    context->messages.push_back(ar::UserMessage{outcome.additional_context, ar::NowMillis()});
+  }
+  if (!outcome.system_message.empty() && events.on_warning) {
+    events.on_warning(outcome.system_message);
+  }
+}
+
+
+// Bounds the turn-failure hook that keeps asking to recover (MAX_TURN_FAILURE_RECOVERIES).
+constexpr int kMaxTurnFailureRecoveries = 4;
+
+// The failure a `recover` replaced: a `restore` ends the Turn with it instead of the failure the
+// repeated call came back with (Pi's `replacedFailure`).
+struct ReplacedFailure {
+  std::string code;
+  std::string message;
+  bool retryable = false;
+};
+
+std::int64_t NowEpochMs() { return ar::NowMillis(); }
+
+bool Cancelled(const TurnOptions& options) {
+  return options.cancel != nullptr && options.cancel->load();
+}
+
+bool TimedOut(const TurnOptions& options) {
+  return options.deadline_ms.has_value() && NowEpochMs() >= *options.deadline_ms;
+}
+
+// Sleeps in small slices so cancellation and the run deadline are honoured.
+// Returns false when the wait was cut short.
+bool InterruptibleSleep(std::int64_t delay_ms, const TurnOptions& options) {
+  const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms);
+  while (std::chrono::steady_clock::now() < end) {
+    if (Cancelled(options) || TimedOut(options)) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  return true;
+}
+
+void AddUsage(ar::Usage& total, const ar::Usage& step) {
+  total.input += step.input;
+  total.output += step.output;
+  total.cache_read += step.cache_read;
+  total.cache_write += step.cache_write;
+  total.reasoning += step.reasoning;
+  total.total_tokens += step.total_tokens;
+}
+
+// One physical request with its reply-loop guard. Deltas are forwarded to the
+// caller as they arrive; `emitted` records whether anything reached the user,
+// which decides whether a failed attempt may be retried without duplicating
+// output.
+struct Attempt {
+  ar::AssistantMessage message;
+  bool emitted = false;
+  std::optional<LoopTrip> loop;
+};
+
+Attempt StreamOnce(ar::Provider& provider, const ar::ModelConfig& model,
+                   const ar::Context& context, const TurnEvents& events) {
+  Attempt attempt;
+  LoopGuard guard;
+  std::atomic<bool> abort{false};
+
+  auto observe = [&](const std::string& delta, bool reasoning,
+                     const std::function<void(const std::string&)>& forward) {
+    if (delta.empty()) return;
+    attempt.emitted = true;
+    if (forward) forward(delta);
+    if (auto trip = guard.Feed(delta, reasoning)) {
+      attempt.loop = trip;
+      abort.store(true);
+    }
+  };
+
+  ar::StreamCallbacks callbacks;
+  callbacks.abort = &abort;
+  callbacks.on_text_delta = [&](const std::string& delta) {
+    observe(delta, false, events.on_text_delta);
+  };
+  callbacks.on_thinking_delta = [&](const std::string& delta) {
+    observe(delta, true, events.on_thinking_delta);
+  };
+
+  attempt.message = provider.Stream(model, context, callbacks);
+  if (attempt.loop) {
+    attempt.message.stop_reason = ar::StopReason::kError;
+    attempt.message.error_message = LoopMessage(*attempt.loop);
+  }
+  return attempt;
+}
+
+}  // namespace
+
+TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Context& context,
+                   const ToolRegistry& tools, const TurnEvents& events,
+                   const TurnOptions& options) {
+  TurnResult result;
+  context.tools = tools.Specs();
+
+  const std::string turn_id =
+      !options.turn_id.empty() ? options.turn_id
+                               : (options.session_id.empty() ? "turn" : options.session_id);
+  agent_extension::TurnCtx extension_turn;
+  extension_turn.session_id = options.session_id;
+  extension_turn.turn_id = turn_id;
+  extension_turn.workspace_dir = options.cwd.string();
+  std::vector<ar::ToolResultMessage> observations;
+  std::vector<nlohmann::json> observation_args;
+  struct TurnEndGuard {
+    const agent_extension::ExtensionSet* extensions = nullptr;
+    const agent_extension::TurnCtx* turn = nullptr;
+    ~TurnEndGuard() {
+      if (extensions != nullptr && turn != nullptr) extensions->TurnEnd(*turn);
+    }
+  } turn_end_guard{options.extensions, &extension_turn};
+  if (options.extensions != nullptr) options.extensions->TurnStart(extension_turn);
+
+  std::mt19937 random = options.random_seed != 0 ? std::mt19937(options.random_seed)
+                                                 : std::mt19937(std::random_device{}());
+  const std::int64_t started_ms = NowEpochMs();
+  // The turn-failure recoveries of this Turn, the failed request a resend repeats (3.4), and the
+  // failure the latest recovery replaced (a `restore` reports it).
+  int turn_failure_recoveries = 0;
+  std::optional<ar::Context> resend;
+  std::optional<ReplacedFailure> replaced_failure;
+
+  // Offers the failure to the turn-failure hooks. `kRecover` drops the response and repeats the
+  // call; `kRestore` ends the Turn with the failure the latest recovery replaced (built into
+  // `result` here); `kNone` leaves the failure to end the Turn. `loop` marks a reply stopped by the
+  // loop guard, whose failure is reported as such.
+  enum class FailureHookOutcome { kNone, kRecover, kRestore };
+  auto recover_failure = [&](const ar::AssistantMessage& message,
+                             agent_extension::TurnFailureReasonKind kind, const std::string& reason,
+                             const ar::Context& request,
+                             bool loop) -> FailureHookOutcome {
+    if (options.extensions == nullptr || Cancelled(options) ||
+        turn_failure_recoveries >= kMaxTurnFailureRecoveries) {
+      return FailureHookOutcome::kNone;
+    }
+    agent_extension::TurnFailureEvent event;
+    event.turn = extension_turn;
+    event.kind = kind;
+    event.message = &message;
+    event.request = &request;
+    event.reason = reason;
+    event.recoverable = turn_failure_recoveries < kMaxTurnFailureRecoveries;
+    event.stream_layer_failure = loop;
+    const agent_extension::TurnFailureDecision decision = options.extensions->TurnFailure(event);
+    if (decision.kind == agent_extension::TurnFailureKind::kRecover) {
+      turn_failure_recoveries += 1;
+      if (decision.replay) resend = request;
+      replaced_failure =
+          ReplacedFailure{loop ? "LLM_REPLY_LOOP" : FailureCode(message),
+                          message.error_message.value_or("Model request failed."),
+                          IsRetryableFailure(message)};
+      return FailureHookOutcome::kRecover;
+    }
+    if (decision.kind == agent_extension::TurnFailureKind::kRestore && replaced_failure) {
+      // The Turn reports the failure the recovery replaced, not this one (2.3, 3.7).
+      result.status = TurnStatus::kFailed;
+      result.stop_reason = ar::StopReason::kError;
+      result.error = shared::RuntimeError(replaced_failure->code, replaced_failure->message,
+                                          replaced_failure->retryable);
+      return FailureHookOutcome::kRestore;
+    }
+    return FailureHookOutcome::kNone;
+  };
+
+  for (int step = 1; step <= options.max_steps; ++step) {
+    if (Cancelled(options)) {
+      result.status = TurnStatus::kCancelled;
+      result.stop_reason = ar::StopReason::kAborted;
+      result.error = shared::RuntimeError("ABORTED", "Execution was cancelled.");
+      return result;
+    }
+    if (TimedOut(options)) {
+      result.status = TurnStatus::kTimeout;
+      result.stop_reason = ar::StopReason::kAborted;
+      result.error = shared::RuntimeError("TIMEOUT", "Run timed out.", true);
+      return result;
+    }
+
+    // Request-only messages of this call (after-compaction hints). The
+    // persisted transcript in `context` is not changed by them.
+    std::optional<ar::Context> request_override;
+    if (resend) {
+      // A resent request is the failed one, sent as it was: no steering and no
+      // before-call hook runs for it (turn-failure replay).
+      request_override = std::move(resend);
+      resend.reset();
+    } else {
+      // A steered message joins the running Turn as user input. It is delivered
+      // before the next model call so the model sees it in the same Turn.
+      if (options.take_steering) {
+        for (const std::string& text : options.take_steering()) {
+          if (text.empty()) continue;
+          context.messages.push_back(ar::UserMessage{text, ar::NowMillis()});
+        }
+      }
+      if (options.extensions != nullptr) {
+        const agent_extension::BeforeLlmCallDecision decision = options.extensions->BeforeLlmCall(
+            agent_extension::BeforeLlmCallInput{extension_turn, &context});
+        if (decision.kind == agent_extension::BeforeLlmCallKind::kReplaceMessages) {
+          context.messages = decision.messages;
+          if (decision.request_messages) {
+            request_override = context;
+            request_override->messages = *decision.request_messages;
+          }
+        } else if (decision.kind == agent_extension::BeforeLlmCallKind::kFail) {
+          result.status = TurnStatus::kFailed;
+          result.stop_reason = ar::StopReason::kError;
+          const std::string code =
+              decision.reason.empty() ? "CONTEXT_WINDOW_EXCEEDED" : decision.reason;
+          result.error = shared::RuntimeError(
+              code, decision.message.empty() ? code : decision.message, false);
+          return result;
+        }
+      }
+    }
+    if (options.extensions != nullptr) {
+      agent_extension::LlmCallPrepared prepared;
+      prepared.turn = extension_turn;
+      prepared.system_prompt = context.system_prompt;
+      prepared.tools = context.tools;
+      prepared.model_id = model.id;
+      prepared.provider_id = model.provider_id;
+      prepared.api = ar::ApiName(model.api);
+      prepared.thinking_level = model.effort;
+      prepared.max_tokens = model.max_tokens;
+      prepared.host_max_output_tokens = model.max_tokens;
+      options.extensions->OnLlmCallPrepared(prepared);
+    }
+
+    // Retry loop for one logical model call. Retries only happen while no
+    // output has reached the user, so a repeated attempt never duplicates text.
+    const ar::Context& request = request_override ? *request_override : context;
+    ar::ModelConfig call_model = model;
+    if (options.resolve_output_budget) {
+      const CallOutputBudget budget = options.resolve_output_budget(request);
+      call_model.max_tokens = budget.max_tokens;
+      if (budget.disable_reasoning) call_model.effort.clear();
+    }
+    Attempt attempt;
+    for (int retry = 0;; ++retry) {
+      attempt = StreamOnce(provider, call_model, request, events);
+      const ar::AssistantMessage& message = attempt.message;
+      if (message.stop_reason != ar::StopReason::kError || attempt.loop) break;
+      if (attempt.emitted || !IsRetryableFailure(message)) break;
+      if (retry >= options.retry.max_retries) break;
+      const std::int64_t elapsed = NowEpochMs() - started_ms;
+      if (elapsed >= options.retry.max_elapsed_ms) break;
+
+      const std::int64_t delay =
+          RetryDelayMs(options.retry, retry, message.retry_after_ms, random);
+      result.retries += 1;
+      if (events.on_retry) {
+        events.on_retry(retry + 1, delay, message.error_message.value_or("request failed"));
+      }
+      if (!InterruptibleSleep(delay, options)) break;
+    }
+
+    ar::AssistantMessage message = attempt.message;
+    result.steps = step;
+    if (options.extensions != nullptr) {
+      const agent_extension::LlmDecision decision =
+          options.extensions->AfterLlmCall({extension_turn, &message, step});
+      if (decision.kind == agent_extension::LlmDecisionKind::kRetry) {
+        // The response is dropped; the hint is appended and the request repeats.
+        if (!decision.prompt.empty()) {
+          context.messages.push_back(ar::UserMessage{decision.prompt, ar::NowMillis()});
+        }
+        continue;
+      }
+      if (decision.kind == agent_extension::LlmDecisionKind::kFollowUp) {
+        AddUsage(result.usage, message.usage);
+        context.messages.push_back(message);
+        if (events.on_turn_end) events.on_turn_end(message);
+        if (!decision.prompt.empty()) {
+          context.messages.push_back(ar::UserMessage{decision.prompt, ar::NowMillis()});
+        }
+        continue;
+      }
+      if (decision.kind == agent_extension::LlmDecisionKind::kFail) {
+        // A failed response is rejected as a whole. Never let its still-pending tool intent
+        // execute, and offer the rejection to the turn-failure hooks first (events.ts).
+        message.content.erase(
+            std::remove_if(message.content.begin(), message.content.end(),
+                           [](const ar::ContentBlock& block) {
+                             return std::holds_alternative<ar::ToolCallBlock>(block);
+                           }),
+            message.content.end());
+        const FailureHookOutcome outcome = recover_failure(
+            message, agent_extension::TurnFailureReasonKind::kResponseRejected,
+            decision.reason.empty() ? std::string("after_llm_call_failed") : decision.reason,
+            request, false);
+        if (outcome == FailureHookOutcome::kRecover) continue;
+        if (outcome == FailureHookOutcome::kRestore) return result;
+        AddUsage(result.usage, message.usage);
+        context.messages.push_back(std::move(message));
+        result.status = TurnStatus::kFailed;
+        result.stop_reason = ar::StopReason::kError;
+        result.error = shared::RuntimeError(
+            decision.reason.empty() ? "TURN_FAILED" : decision.reason,
+            "The turn ended: " + (decision.reason.empty() ? std::string("failed") : decision.reason),
+            false);
+        return result;
+      }
+    }
+    // A provider error is offered to the turn-failure hook before the Turn ends (3.4). A
+    // recovered response is dropped, as a retried one is, and the call repeats. A reply the loop
+    // guard stopped is offered too: the reference reports it as a provider failure, and only the
+    // hook's own bound keeps a repeating reply from looping forever.
+    if (message.stop_reason == ar::StopReason::kError) {
+      const FailureHookOutcome outcome =
+          recover_failure(message, agent_extension::TurnFailureReasonKind::kProviderError, "",
+                          request, attempt.loop.has_value());
+      if (outcome == FailureHookOutcome::kRecover) continue;
+      if (outcome == FailureHookOutcome::kRestore) return result;
+    }
+
+    AddUsage(result.usage, message.usage);
+    context.messages.push_back(message);
+    if (events.on_turn_end) events.on_turn_end(message);
+
+    if (message.stop_reason == ar::StopReason::kError) {
+      result.status = TurnStatus::kFailed;
+      result.stop_reason = ar::StopReason::kError;
+      const std::string code = attempt.loop ? "LLM_REPLY_LOOP" : FailureCode(message);
+      const bool retryable = IsRetryableFailure(message);
+      result.error = shared::RuntimeError(code, message.error_message.value_or("Model request failed."),
+                                          retryable);
+      return result;
+    }
+    if (message.stop_reason == ar::StopReason::kAborted) {
+      result.status = TurnStatus::kCancelled;
+      result.stop_reason = ar::StopReason::kAborted;
+      result.error = shared::RuntimeError("ABORTED", "Execution was cancelled.");
+      return result;
+    }
+
+    result.final_text = ar::TextOf(message);
+    std::vector<const ar::ToolCallBlock*> calls = ar::ToolCalls(message);
+    if (calls.empty()) {
+      result.stop_reason = message.stop_reason;
+      result.status = TurnStatus::kSucceeded;
+      return result;
+    }
+
+    for (const ar::ToolCallBlock* call : calls) {
+      if (Cancelled(options)) {
+        result.status = TurnStatus::kCancelled;
+        result.stop_reason = ar::StopReason::kAborted;
+        result.error = shared::RuntimeError("ABORTED", "Execution was cancelled.");
+        return result;
+      }
+      if (events.on_tool_start) events.on_tool_start(*call);
+
+      ar::ToolResultMessage tool_result;
+      tool_result.tool_call_id = call->id;
+      tool_result.tool_name = call->name;
+      tool_result.timestamp_ms = ar::NowMillis();
+
+      Tool* tool = tools.Find(call->name);
+      std::string deny_reason;
+      bool hook_blocked = false;
+      nlohmann::json extension_args = call->arguments;
+      agent_extension::ToolCallCtx extension_call;
+      extension_call.turn = extension_turn;
+      extension_call.tool_call_id = call->id;
+      extension_call.tool_name = call->name;
+      extension_call.args = &extension_args;
+      extension_call.definition = tool != nullptr ? &tool->Definition() : nullptr;
+      extension_call.assistant_message = &message;
+      std::optional<std::string> extension_text;
+      bool terminate = false;
+      if (tool != nullptr && options.extensions != nullptr) {
+        const agent_extension::ToolDecision decision =
+            options.extensions->BeforeToolCall(extension_call);
+        if (decision.block) {
+          hook_blocked = true;
+          deny_reason = decision.reason;
+        }
+      }
+      if (tool != nullptr && options.hooks != nullptr && !options.hooks->empty()) {
+        plugin_hooks::Outcome pre = options.hooks->Run(
+            protocol::HookEvent::kPreToolUse, call->name,
+            plugin_hooks::Payload(protocol::HookEvent::kPreToolUse, options.session_id,
+                                  call->name, call->arguments, nlohmann::json(), ""),
+            options.cwd);
+        hook_blocked = pre.blocked;
+        deny_reason = pre.reason;
+        ApplyHookSideEffects(pre, events, &context);
+      }
+      if (tool == nullptr) {
+        tool_result.text = "Tool \"" + call->name + "\" not found";
+        tool_result.is_error = true;
+      } else if (hook_blocked) {
+        tool_result.text = "Blocked by PreToolUse hook: " + deny_reason;
+        tool_result.is_error = true;
+      } else if (options.authorize &&
+                 !options.authorize(tool->Definition(), extension_args, deny_reason)) {
+        tool_result.text = deny_reason.empty() ? "Permission denied for " + call->name : deny_reason;
+        tool_result.is_error = true;
+      } else {
+        ToolResult output = tool->Execute(extension_args);
+        tool_result.text = std::move(output.text);
+        tool_result.is_error = output.is_error;
+        terminate = output.terminate;
+      }
+
+      if (options.extensions != nullptr && tool != nullptr) {
+        extension_text = options.extensions->AfterToolCall(extension_call, tool_result.text,
+                                                           tool_result.is_error);
+        if (extension_text) tool_result.text = *extension_text;
+      }
+
+      if (options.hooks != nullptr && !options.hooks->empty() && tool != nullptr) {
+        plugin_hooks::Outcome post = options.hooks->Run(
+            protocol::HookEvent::kPostToolUse, call->name,
+            plugin_hooks::Payload(protocol::HookEvent::kPostToolUse, options.session_id,
+                                  call->name, call->arguments,
+                                  nlohmann::json{{"text", tool_result.text},
+                                                 {"is_error", tool_result.is_error}},
+                                  ""),
+            options.cwd);
+        ApplyHookSideEffects(post, events, &context);
+      }
+
+      if (events.on_tool_end) events.on_tool_end(tool_result);
+      observations.push_back(tool_result);
+      observation_args.push_back(call->arguments);
+      if (terminate) {
+        // A lifecycle tool ends the Turn as soon as its result is recorded.
+        result.status = TurnStatus::kSucceeded;
+        result.stop_reason = message.stop_reason;
+        return result;
+      }
+      context.messages.push_back(std::move(tool_result));
+    }
+
+    if (options.extensions != nullptr) {
+      for (std::string& steering :
+           options.extensions->StepEnd({extension_turn, observations, observation_args, false})) {
+        context.messages.push_back(ar::UserMessage{std::move(steering), ar::NowMillis()});
+      }
+    }
+    observations.clear();
+    observation_args.clear();
+  }
+
+  result.status = TurnStatus::kLimitExceeded;
+  result.stop_reason = ar::StopReason::kError;
+  result.error = shared::RuntimeError(
+      "LIMIT_EXCEEDED", "Stopped after " + std::to_string(options.max_steps) + " assistant steps.");
+  return result;
+}
+
+}  // namespace mcode::agent_core

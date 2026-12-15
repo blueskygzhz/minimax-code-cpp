@@ -1,0 +1,57 @@
+minimax-code-cpp
+
+This project is a C++ port of the headless core of MiniMax Code
+(https://github.com/MiniMax-AI/minimax-code), which itself builds on pi
+(https://github.com/earendil-works/pi, MIT, Copyright (c) 2025 Mario Zechner).
+
+Ported areas and their TypeScript sources (paths inside the minimax-code
+repository):
+
+  protocol/
+    local.ts, runtime.ts                 packages/protocol/src/
+
+  shared/
+    sensitive-paths.ts                   packages/shared/src/
+    local-runtime-paths.ts               packages/shared/src/
+    llm-error-classifier.ts (shape)      packages/shared/src/
+
+  config/
+    config.ts (subset), data-dir.ts      packages/config/src/
+    minimax-model-catalog.ts             packages/config/src/
+    permission-config.ts (shape)         packages/config/src/
+
+  agent-runtime/
+    OpenAI completions, Anthropic        third_party/pi-mono/packages/ai/src/providers/
+    messages, message model, SSE         third_party/pi-mono/packages/ai/src/
+    model-selection.ts (shape)           packages/tui/src/headless/
+
+  agent-core/
+    pi-turn-runner/llm-retry.ts          packages/agent-core/src/
+    pi-turn-runner/llm-reply-loop-guard.ts
+    tools.ts (contract)                  packages/agent-core/src/
+    hooks.md (registration shape)        docs/hooks.md
+
+  agent-tools/
+    core-tools/defs.ts, read-tool.ts,    packages/agent-tools/src/
+    write-edit-tools.ts, bash-tool.ts,
+    grep-tool.ts, glob-tool.ts
+    shared/read-postprocess.ts           packages/agent-tools/src/
+    desktop/local-sensitive.ts           packages/agent-tools/src/
+    permissions/rules.ts (shape)         packages/local-runtime/src/
+
+  local-runtime-v2/
+    persistence/layout/v2-*.ts           packages/local-runtime/src/
+    application session/turn services    packages/local-runtime-v2/src/
+
+  tui/
+    cli/contract.ts                      packages/tui/src/
+    headless/invocation.ts               packages/tui/src/
+    headless/contract.ts                 packages/tui/src/
+    headless/output.ts                   packages/tui/src/
+    headless/events.ts                   packages/tui/src/
+    headless/exit-policy.ts              packages/tui/src/
+
+Third-party libraries fetched at configure time (see CMakeLists.txt):
+  - nlohmann/json 3.11.3 (MIT)
+  - cpp-httplib 0.18.3 (MIT)
+  - GoogleTest 1.14.0 (BSD-3-Clause), tests only

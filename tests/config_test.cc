@@ -1,0 +1,180 @@
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include <gtest/gtest.h>
+#include <unistd.h>
+
+#include "agent-runtime/model_resolver.h"
+#include "config/config.h"
+#include "config/data_dir.h"
+#include "config/model_catalog.h"
+#include "config/yaml_subset.h"
+
+namespace mcode::config {
+namespace fs = std::filesystem;
+namespace {
+
+class ConfigTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    root_ = fs::temp_directory_path() / ("mcode-config-" + std::to_string(getpid()));
+    fs::create_directories(root_);
+    setenv("MINIMAX_DATA_DIR", root_.c_str(), 1);
+  }
+  void TearDown() override {
+    unsetenv("MINIMAX_DATA_DIR");
+    std::error_code ec;
+    fs::remove_all(root_, ec);
+  }
+  fs::path root_;
+};
+
+TEST_F(ConfigTest, ParsesNestedYamlAndLists) {
+  const std::string yaml =
+      "model: minimax/MiniMax-M4\n"
+      "permission:\n"
+      "  mode: full\n"
+      "providers:\n"
+      "  minimax:\n"
+      "    baseUrl: https://example.invalid/v1\n"
+      "    apiKeyEnv: CUSTOM_KEY\n"
+      "hooks:\n"
+      "  - event: PreToolUse\n"
+      "    match: bash\n"
+      "    command: ./check.sh\n"
+      "    timeout: 3\n";
+  nlohmann::json document;
+  std::string error;
+  ASSERT_TRUE(ParseYamlSubset(yaml, document, error)) << error;
+  EXPECT_EQ(document["model"], "minimax/MiniMax-M4");
+  EXPECT_EQ(document["permission"]["mode"], "full");
+  EXPECT_EQ(document["providers"]["minimax"]["baseUrl"], "https://example.invalid/v1");
+  ASSERT_TRUE(document["hooks"].is_array());
+  ASSERT_EQ(document["hooks"].size(), 1u);
+  EXPECT_EQ(document["hooks"][0]["event"], "PreToolUse");
+  EXPECT_EQ(document["hooks"][0]["timeout"], 3);
+}
+
+TEST_F(ConfigTest, ParsesMcpServers) {
+  const std::string yaml =
+      "mcpServers:\n"
+      "  files:\n"
+      "    command: npx\n"
+      "    args:\n"
+      "      - -y\n"
+      "      - @modelcontextprotocol/server-filesystem\n"
+      "    env:\n"
+      "      ROOT: /tmp\n"
+      "    timeout: 12\n";
+  const fs::path path = root_ / "config.yaml";
+  {
+    std::ofstream out(path);
+    out << yaml;
+  }
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  ASSERT_EQ(config.mcp_servers.size(), 1u);
+  EXPECT_EQ(config.mcp_servers[0].name, "files");
+  EXPECT_EQ(config.mcp_servers[0].command, "npx");
+  ASSERT_EQ(config.mcp_servers[0].args.size(), 2u);
+  EXPECT_EQ(config.mcp_servers[0].args[1], "@modelcontextprotocol/server-filesystem");
+  EXPECT_EQ(config.mcp_servers[0].env["ROOT"], "/tmp");
+  EXPECT_EQ(config.mcp_servers[0].timeout_seconds, 12);
+}
+
+TEST_F(ConfigTest, RejectsInvalidIndentation) {
+  nlohmann::json document;
+  std::string error;
+  EXPECT_FALSE(ParseYamlSubset("a:\n\tb: 1\n", document, error));
+  EXPECT_FALSE(error.empty());
+}
+
+TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
+  fs::path path = root_ / "config.yaml";
+  std::ofstream(path) << "model: minimax/MiniMax-M3\n"
+                         "permission: smart\n"
+                         "providers:\n"
+                         "  minimax:\n"
+                         "    baseUrl: https://proxy.invalid/v1\n"
+                         "    apiKey: secret\n";
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_EQ(config.model, "minimax/MiniMax-M3");
+  ASSERT_EQ(config.providers.count("minimax"), 1u);
+  EXPECT_EQ(config.providers["minimax"].base_url, "https://proxy.invalid/v1");
+  EXPECT_EQ(config.providers["minimax"].api_key, "secret");
+  // Built-in providers stay available.
+  EXPECT_EQ(config.providers.count("minimax-anthropic"), 1u);
+}
+
+TEST_F(ConfigTest, MissingExplicitConfigIsAnError) {
+  Config config;
+  std::string error;
+  EXPECT_FALSE(LoadConfig(root_, fs::path(root_ / "missing.yaml"), config, error));
+  EXPECT_FALSE(error.empty());
+}
+
+TEST_F(ConfigTest, MissingDefaultConfigIsNotAnError) {
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfig(root_, std::nullopt, config, error)) << error;
+  EXPECT_EQ(config.model, "minimax/MiniMax-M3.1-Flash");
+  EXPECT_EQ(config.permission, protocol::PermissionMode::kSmart);
+}
+
+TEST_F(ConfigTest, ResolvesDataDirFromEnvironment) {
+  std::string error;
+  EXPECT_EQ(ResolveDataDir(std::nullopt, error), root_);
+}
+
+TEST(ModelCatalogTest, ShipsTheMiniMaxRoster) {
+  const ModelSpec* model = FindModel("minimax", "MiniMax-M3.1-Flash");
+  ASSERT_NE(model, nullptr);
+  EXPECT_EQ(model->output_limit, 128000);
+  EXPECT_EQ(model->effort_options.size(), 6u);
+  EXPECT_NE(FindProvider("minimax-anthropic"), nullptr);
+  EXPECT_EQ(FindModel("minimax", "unknown"), nullptr);
+}
+
+TEST(ModelResolverTest, ParsesProviderModelAndVariant) {
+  agent_runtime::ModelReference reference;
+  std::string error;
+  ASSERT_TRUE(ParseModelReference("minimax/MiniMax-M3.1-Flash#thinking", reference, error));
+  EXPECT_EQ(reference.provider_id, "minimax");
+  EXPECT_EQ(reference.model_id, "MiniMax-M3.1-Flash");
+  EXPECT_EQ(reference.variant, "thinking");
+  EXPECT_FALSE(ParseModelReference("MiniMax-M3.1-Flash", reference, error));
+  EXPECT_FALSE(ParseModelReference("minimax/", reference, error));
+}
+
+TEST(ModelResolverTest, BuildsModelConfigFromProviderSettings) {
+  Config config = DefaultConfig();
+  config.providers["minimax"].base_url = "https://proxy.invalid/v1";
+  config.providers["minimax"].api_key = "k";
+  agent_runtime::ModelReference reference{"minimax", "MiniMax-M3.1-Flash", ""};
+  agent_runtime::ModelResolution resolution;
+  std::string error;
+  ASSERT_TRUE(agent_runtime::ResolveModelConfig(config, reference, 0, resolution, error)) << error;
+  EXPECT_EQ(resolution.model.api, agent_runtime::Api::kOpenAICompletions);
+  EXPECT_EQ(resolution.model.base_url, "https://proxy.invalid/v1");
+  EXPECT_EQ(resolution.model.api_key, "k");
+  EXPECT_EQ(resolution.model.max_tokens, 128000);
+}
+
+TEST(ModelResolverTest, ValidatesEffortAgainstTheRoster) {
+  ModelSpec spec;
+  spec.effort_options = {"default", "high"};
+  std::string error;
+  EXPECT_TRUE(agent_runtime::ValidateEffort(spec, "minimax/MiniMax-M4", "high", error));
+  EXPECT_FALSE(agent_runtime::ValidateEffort(spec, "minimax/MiniMax-M4", "xhigh", error));
+  EXPECT_FALSE(error.empty());
+  ModelSpec no_effort;
+  EXPECT_FALSE(agent_runtime::ValidateEffort(no_effort, "minimax/MiniMax-M3", "high", error));
+}
+
+}  // namespace
+}  // namespace mcode::config

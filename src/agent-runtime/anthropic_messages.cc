@@ -1,0 +1,274 @@
+#include "agent-runtime/anthropic_messages.h"
+
+#include <map>
+#include <optional>
+#include <string>
+
+namespace mcode::agent_runtime {
+namespace {
+
+using json = nlohmann::json;
+
+constexpr const char* kAnthropicVersion = "2023-06-01";
+
+std::string JoinUrl(const std::string& base, const std::string& path) {
+  std::string root = base;
+  while (!root.empty() && root.back() == '/') root.pop_back();
+  return root + path;
+}
+
+StopReason MapStopReason(const std::string& reason, bool& is_error, std::string& error) {
+  is_error = false;
+  if (reason == "end_turn" || reason == "stop_sequence") return StopReason::kStop;
+  if (reason == "max_tokens") return StopReason::kLength;
+  if (reason == "tool_use") return StopReason::kToolUse;
+  if (reason == "refusal") {
+    is_error = true;
+    error = "Model refused the request";
+    return StopReason::kError;
+  }
+  return StopReason::kStop;
+}
+
+json ConvertAssistant(const AssistantMessage& message) {
+  json content = json::array();
+  for (const auto& block : message.content) {
+    if (const auto* text = std::get_if<TextBlock>(&block)) {
+      if (!text->text.empty()) content.push_back({{"type", "text"}, {"text", text->text}});
+    } else if (const auto* call = std::get_if<ToolCallBlock>(&block)) {
+      content.push_back({{"type", "tool_use"}, {"id", call->id}, {"name", call->name},
+                         {"input", call->arguments}});
+    }
+    // Thinking blocks are not replayed; signatures are not captured yet.
+  }
+  return {{"role", "assistant"}, {"content", content}};
+}
+
+json ToolResultBlock(const ToolResultMessage& message) {
+  return {{"type", "tool_result"},
+          {"tool_use_id", message.tool_call_id},
+          {"content", message.text},
+          {"is_error", message.is_error}};
+}
+
+class AnthropicMessagesSink : public StreamEventSink {
+ public:
+  AnthropicMessagesSink(ModelConfig model, StreamCallbacks callbacks)
+      : model_(std::move(model)), callbacks_(std::move(callbacks)) {}
+
+  void OnEvent(const std::string& event, const std::string& data) override {
+    json payload = json::parse(data, nullptr, false);
+    if (payload.is_discarded() || !payload.is_object()) return;
+    const std::string type = payload.value("type", event);
+
+    if (type == "message_start") {
+      OnMessageStart(payload);
+    } else if (type == "content_block_start") {
+      OnBlockStart(payload);
+    } else if (type == "content_block_delta") {
+      OnBlockDelta(payload);
+    } else if (type == "message_delta") {
+      OnMessageDelta(payload);
+    } else if (type == "message_stop") {
+      done_ = true;
+    } else if (type == "error") {
+      const json err = payload.value("error", json::object());
+      error_ = err.value("message", payload.dump());
+    }
+  }
+
+  bool ShouldAbort() const override {
+    return callbacks_.abort != nullptr && callbacks_.abort->load();
+  }
+
+  AssistantMessage Finish(int /*http_status*/) override {
+    AssistantMessage out;
+    out.api = ApiName(Api::kAnthropicMessages);
+    out.model = model_.id;
+    out.usage = usage_;
+    out.timestamp_ms = NowMillis();
+
+    for (auto& [index, block] : blocks_) {
+      if (block.type == "text") {
+        out.content.push_back(TextBlock{block.text});
+      } else if (block.type == "thinking") {
+        out.content.push_back(ThinkingBlock{block.text});
+      } else if (block.type == "tool_use") {
+        ToolCallBlock call;
+        call.id = block.id;
+        call.name = block.name;
+        call.arguments = ParseInput(block.partial_json);
+        out.content.push_back(std::move(call));
+      }
+    }
+
+    if (!error_.empty()) {
+      out.stop_reason = StopReason::kError;
+      out.error_message = error_;
+      return out;
+    }
+    if (!done_) {
+      out.stop_reason = StopReason::kError;
+      out.error_message = "Anthropic stream ended before message_stop";
+      return out;
+    }
+    if (stop_reason_.has_value()) {
+      bool is_error = false;
+      std::string error;
+      out.stop_reason = MapStopReason(*stop_reason_, is_error, error);
+      if (is_error) out.error_message = error;
+    } else {
+      out.stop_reason = StopReason::kStop;
+    }
+    return out;
+  }
+
+ private:
+  struct Block {
+    std::string type;
+    std::string text;
+    std::string id;
+    std::string name;
+    std::string partial_json;
+  };
+
+  void OnMessageStart(const json& payload) {
+    if (!payload.contains("message") || !payload["message"].is_object()) return;
+    const json& message = payload["message"];
+    if (message.contains("usage") && message["usage"].is_object()) {
+      const json& usage = message["usage"];
+      usage_.input = usage.value("input_tokens", 0);
+      usage_.cache_read = usage.value("cache_read_input_tokens", 0);
+      usage_.cache_write = usage.value("cache_creation_input_tokens", 0);
+    }
+  }
+
+  void OnBlockStart(const json& payload) {
+    const std::size_t index = payload.value("index", 0);
+    if (!payload.contains("content_block") || !payload["content_block"].is_object()) return;
+    const json& source = payload["content_block"];
+    Block block;
+    block.type = source.value("type", std::string());
+    block.text = source.value("text", source.value("thinking", std::string()));
+    block.id = source.value("id", std::string());
+    block.name = source.value("name", std::string());
+    if (block.type == "tool_use" && source.contains("input") && source["input"].is_object() &&
+        !source["input"].empty()) {
+      block.partial_json = source["input"].dump();
+    }
+    blocks_[index] = std::move(block);
+  }
+
+  void OnBlockDelta(const json& payload) {
+    const std::size_t index = payload.value("index", 0);
+    if (!payload.contains("delta") || !payload["delta"].is_object()) return;
+    const json& delta = payload["delta"];
+    const std::string type = delta.value("type", std::string());
+    auto it = blocks_.find(index);
+    if (it == blocks_.end()) return;
+    Block& block = it->second;
+
+    if (type == "text_delta") {
+      const std::string piece = delta.value("text", std::string());
+      block.text += piece;
+      if (!piece.empty() && callbacks_.on_text_delta) callbacks_.on_text_delta(piece);
+    } else if (type == "thinking_delta") {
+      const std::string piece = delta.value("thinking", std::string());
+      block.text += piece;
+      if (!piece.empty() && callbacks_.on_thinking_delta) callbacks_.on_thinking_delta(piece);
+    } else if (type == "input_json_delta") {
+      block.partial_json += delta.value("partial_json", std::string());
+    }
+  }
+
+  void OnMessageDelta(const json& payload) {
+    if (payload.contains("delta") && payload["delta"].is_object()) {
+      const json& delta = payload["delta"];
+      if (delta.contains("stop_reason") && delta["stop_reason"].is_string()) {
+        stop_reason_ = delta["stop_reason"].get<std::string>();
+      }
+    }
+    if (payload.contains("usage") && payload["usage"].is_object()) {
+      usage_.output = payload["usage"].value("output_tokens", usage_.output);
+    }
+    usage_.total_tokens = usage_.input + usage_.output + usage_.cache_read + usage_.cache_write;
+  }
+
+  static json ParseInput(const std::string& raw) {
+    if (raw.empty()) return json::object();
+    json parsed = json::parse(raw, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) return json::object();
+    return parsed;
+  }
+
+  ModelConfig model_;
+  StreamCallbacks callbacks_;
+  std::map<std::size_t, Block> blocks_;
+  Usage usage_;
+  std::optional<std::string> stop_reason_;
+  std::string error_;
+  bool done_ = false;
+};
+
+}  // namespace
+
+nlohmann::json BuildAnthropicMessagesBody(const ModelConfig& model, const Context& context) {
+  json messages = json::array();
+  for (const Message& message : context.messages) {
+    if (const auto* user = std::get_if<UserMessage>(&message)) {
+      messages.push_back({{"role", "user"},
+                          {"content", json::array({{{"type", "text"}, {"text", user->text}}})}});
+    } else if (const auto* assistant = std::get_if<AssistantMessage>(&message)) {
+      json converted = ConvertAssistant(*assistant);
+      if (!converted["content"].empty()) messages.push_back(converted);
+    } else if (const auto* result = std::get_if<ToolResultMessage>(&message)) {
+      // Consecutive tool results share one user message, as the Messages API expects.
+      json block = ToolResultBlock(*result);
+      if (!messages.empty() && messages.back()["role"] == "user" &&
+          messages.back()["content"].is_array() && !messages.back()["content"].empty() &&
+          messages.back()["content"].back().value("type", std::string()) == "tool_result") {
+        messages.back()["content"].push_back(block);
+      } else {
+        messages.push_back({{"role", "user"}, {"content", json::array({block})}});
+      }
+    }
+  }
+
+  json body = {
+      {"model", model.id},
+      {"max_tokens", model.max_tokens},
+      {"messages", messages},
+      {"stream", true},
+  };
+  if (!context.system_prompt.empty()) body["system"] = context.system_prompt;
+  if (!context.tools.empty()) {
+    json tools = json::array();
+    for (const ToolSpec& tool : context.tools) {
+      tools.push_back({{"name", tool.name},
+                       {"description", tool.description},
+                       {"input_schema", tool.parameters}});
+    }
+    body["tools"] = tools;
+  }
+  return body;
+}
+
+HttpRequest BuildAnthropicMessagesRequest(const ModelConfig& model, const Context& context) {
+  HttpRequest request;
+  request.url = JoinUrl(model.base_url, "/v1/messages");
+  request.headers = {
+      {"x-api-key", model.api_key},
+      {"anthropic-version", kAnthropicVersion},
+      {"Content-Type", "application/json"},
+      {"Accept", "text/event-stream"},
+  };
+  request.body = BuildAnthropicMessagesBody(model, context).dump();
+  return request;
+}
+
+std::unique_ptr<StreamEventSink> MakeAnthropicMessagesSink(const ModelConfig& model,
+                                                          const StreamCallbacks& callbacks) {
+  return std::make_unique<AnthropicMessagesSink>(model, callbacks);
+}
+
+}  // namespace mcode::agent_runtime

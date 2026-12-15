@@ -1,0 +1,564 @@
+#include <atomic>
+#include <deque>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+#include "agent-core/retry.h"
+#include "agent-core/turn_runner.h"
+#include "agent-extension/api.h"
+#include "agent-extension/output_limit_recovery.h"
+
+namespace mcode::agent_core {
+namespace {
+
+using agent_runtime::AssistantMessage;
+using agent_runtime::ContentBlock;
+using agent_runtime::ModelConfig;
+using agent_runtime::StopReason;
+using agent_runtime::TextBlock;
+using agent_runtime::ToolCallBlock;
+using agent_runtime::ToolResultMessage;
+
+class ScriptedProvider : public agent_runtime::Provider {
+ public:
+  explicit ScriptedProvider(std::vector<AssistantMessage> script)
+      : script_(script.begin(), script.end()) {}
+
+  AssistantMessage Stream(const ModelConfig&, const agent_runtime::Context& context,
+                          const agent_runtime::StreamCallbacks& callbacks) override {
+    seen_message_counts.push_back(context.messages.size());
+    AssistantMessage next = script_.front();
+    script_.pop_front();
+    if (!next.error_message && callbacks.on_text_delta) {
+      const std::string text = agent_runtime::TextOf(next);
+      if (!text.empty()) callbacks.on_text_delta(text);
+    }
+    return next;
+  }
+
+  std::vector<std::size_t> seen_message_counts;
+
+ private:
+  std::deque<AssistantMessage> script_;
+};
+
+// Emits `repeat` copies of `line` while returning a normal message; used to
+// exercise the reply loop guard.
+class LoopingProvider : public agent_runtime::Provider {
+ public:
+  LoopingProvider(std::string line, int repeat) : line_(std::move(line)), repeat_(repeat) {}
+
+  AssistantMessage Stream(const ModelConfig&, const agent_runtime::Context&,
+                          const agent_runtime::StreamCallbacks& callbacks) override {
+    for (int i = 0; i < repeat_; ++i) {
+      if (callbacks.on_text_delta) callbacks.on_text_delta(line_);
+    }
+    AssistantMessage message;
+    message.content.push_back(TextBlock{"loop"});
+    message.stop_reason = StopReason::kStop;
+    return message;
+  }
+
+ private:
+  std::string line_;
+  int repeat_;
+};
+
+class EchoTool : public Tool {
+ public:
+  EchoTool() {
+    definition_.name = "echo";
+    definition_.description = "echo";
+    definition_.schema = {{"type", "object"}};
+  }
+  const ToolDefinition& Definition() const override { return definition_; }
+  ToolResult Execute(const nlohmann::json& arguments) override {
+    ++calls;
+    return {definition_.name, arguments.value("text", std::string()), false};
+  }
+  int calls = 0;
+
+ private:
+  ToolDefinition definition_;
+};
+
+AssistantMessage Reply(std::vector<ContentBlock> content, StopReason reason) {
+  AssistantMessage message;
+  message.content = std::move(content);
+  message.stop_reason = reason;
+  message.model = "test-model";
+  return message;
+}
+
+AssistantMessage Error(int status, const std::string& text) {
+  AssistantMessage message;
+  message.stop_reason = StopReason::kError;
+  message.error_message = text;
+  message.http_status = status;
+  return message;
+}
+
+ModelConfig Model() {
+  ModelConfig model;
+  model.id = "test-model";
+  model.provider_id = "minimax";
+  return model;
+}
+
+TurnOptions Options() {
+  TurnOptions options;
+  options.retry.base_delay_ms = 1;
+  options.retry.max_delay_ms = 1;
+  options.retry.max_retries = 3;
+  options.retry.max_elapsed_ms = 60000;
+  options.random_seed = 42;
+  return options;
+}
+
+TEST(TurnRunnerTest, ExecutesToolCallsAndReturnsTheFinalAnswer) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"c1", "echo", {{"text", "hi"}}}}, StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  tools.Add(std::make_unique<EchoTool>());
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.steps, 2);
+  EXPECT_EQ(result.final_text, "done");
+  ASSERT_EQ(context.messages.size(), 3u);
+  const auto& tool_message = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_EQ(tool_message.text, "hi");
+  EXPECT_FALSE(tool_message.is_error);
+}
+
+// Records the messages of each request and replies from a script.
+class RecordingProvider : public agent_runtime::Provider {
+ public:
+  explicit RecordingProvider(std::vector<AssistantMessage> script)
+      : script_(script.begin(), script.end()) {}
+
+  AssistantMessage Stream(const ModelConfig&, const agent_runtime::Context& context,
+                          const agent_runtime::StreamCallbacks&) override {
+    requests.push_back(context.messages);
+    AssistantMessage next = script_.front();
+    script_.pop_front();
+    return next;
+  }
+
+  std::vector<std::vector<agent_runtime::Message>> requests;
+
+ private:
+  std::deque<AssistantMessage> script_;
+};
+
+TEST(TurnRunnerTest, CompactedContinuationHintReachesTheRequestOnly) {
+  // The first reply is cut off while reasoning and is continued with a follow-up.
+  // Before the second call a compaction replaces the history, and the hint of the
+  // output-limit extension is sent with the request but never persisted.
+  agent_extension::AgentExtension compactor{
+      "test-compactor", "", [](agent_extension::ExtensionApi& api) {
+        api.BeforeLlmCallHandler([](const agent_extension::BeforeLlmCallInput& input) {
+          if (input.context->messages.size() < 3) return agent_extension::BeforeLlmCallDecision{};
+          agent_extension::BeforeLlmCallDecision replaced =
+              agent_extension::BeforeLlmCallDecision::Replace(
+                  {agent_runtime::UserMessage{"<summary>", 1}}, "compaction");
+          replaced.compacted = true;
+          return replaced;
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(compactor);
+  extensions.Add(agent_extension::OutputLimitRecoveryExtension(
+      agent_extension::OutputLimitRecoveryExtensionOptions{}));
+
+  RecordingProvider provider({
+      Reply({agent_runtime::ThinkingBlock{"long reasoning"}}, StopReason::kLength),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  ASSERT_EQ(provider.requests.size(), 2u);
+  const std::vector<agent_runtime::Message>& second = provider.requests[1];
+  ASSERT_FALSE(second.empty());
+  const auto* hint = std::get_if<agent_runtime::UserMessage>(&second.back());
+  ASSERT_NE(hint, nullptr);
+  EXPECT_EQ(hint->text, agent_extension::OutputLimitCompactedPrompt());
+  // Persisted history: the summary and the final answer, no hint.
+  ASSERT_EQ(context.messages.size(), 2u);
+  const auto* summary = std::get_if<agent_runtime::UserMessage>(&context.messages[0]);
+  ASSERT_NE(summary, nullptr);
+  EXPECT_EQ(summary->text, "<summary>");
+}
+
+TEST(TurnRunnerTest, PermissionDenialBecomesAToolError) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"c1", "echo", {{"text", "hi"}}}}, StopReason::kToolUse),
+      Reply({TextBlock{"ok"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  tools.Add(std::make_unique<EchoTool>());
+  TurnOptions options = Options();
+  options.authorize = [](const ToolDefinition&, const nlohmann::json&, std::string& reason) {
+    reason = "denied by test";
+    return false;
+  };
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  const auto& tool_message = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_TRUE(tool_message.is_error);
+  EXPECT_EQ(tool_message.text, "denied by test");
+}
+
+TEST(TurnRunnerTest, RetriesRetryableFailuresWithoutOutput) {
+  ScriptedProvider provider({
+      Error(429, "rate limited"),
+      Reply({TextBlock{"recovered"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.retries, 1);
+  EXPECT_EQ(result.final_text, "recovered");
+  EXPECT_EQ(provider.seen_message_counts.size(), 2u);
+}
+
+TEST(TurnRunnerTest, DoesNotRetryAuthFailures) {
+  ScriptedProvider provider({Error(401, "bad key")});
+  ToolRegistry tools;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(result.error.code, "LLM_AUTH_ERROR");
+  EXPECT_EQ(result.retries, 0);
+}
+
+TEST(TurnRunnerTest, StopsAtTheStepLimit) {
+  std::vector<AssistantMessage> script;
+  for (int i = 0; i < 3; ++i) {
+    script.push_back(Reply({ToolCallBlock{"c" + std::to_string(i), "echo", nlohmann::json::object()}},
+                           StopReason::kToolUse));
+  }
+  ScriptedProvider provider(script);
+  ToolRegistry tools;
+  tools.Add(std::make_unique<EchoTool>());
+  TurnOptions options = Options();
+  options.max_steps = 2;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+  EXPECT_EQ(result.status, TurnStatus::kLimitExceeded);
+  EXPECT_EQ(result.steps, 2);
+  EXPECT_EQ(result.error.code, "LIMIT_EXCEEDED");
+}
+
+TEST(TurnRunnerTest, HonorsCancellationBeforeTheFirstStep) {
+  ScriptedProvider provider({Reply({TextBlock{"x"}}, StopReason::kStop)});
+  ToolRegistry tools;
+  std::atomic<bool> cancel{true};
+  TurnOptions options = Options();
+  options.cancel = &cancel;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+  EXPECT_EQ(result.status, TurnStatus::kCancelled);
+  EXPECT_TRUE(context.messages.empty());
+}
+
+TEST(TurnRunnerTest, HonorsAnExpiredDeadline) {
+  ScriptedProvider provider({Reply({TextBlock{"x"}}, StopReason::kStop)});
+  ToolRegistry tools;
+  TurnOptions options = Options();
+  options.deadline_ms = agent_runtime::NowMillis() - 1;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+  EXPECT_EQ(result.status, TurnStatus::kTimeout);
+}
+
+TEST(TurnRunnerTest, LoopGuardStopsARepetitiveReply) {
+  LoopingProvider provider("Let me write the file.\n", 100);
+  ToolRegistry tools;
+  TurnOptions options = Options();
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(result.error.code, "LLM_REPLY_LOOP");
+  EXPECT_NE(result.error.message.find("stuck in a loop"), std::string::npos);
+}
+
+TEST(RetryPolicyTest, ClassifiesFailures) {
+  EXPECT_TRUE(IsRetryableFailure(Error(429, "x")));
+  EXPECT_TRUE(IsRetryableFailure(Error(503, "x")));
+  EXPECT_TRUE(IsRetryableFailure(Error(0, "connect failed")));
+  EXPECT_FALSE(IsRetryableFailure(Error(400, "bad request")));
+  EXPECT_FALSE(IsRetryableFailure(Error(401, "bad key")));
+  EXPECT_FALSE(IsRetryableFailure(Reply({}, StopReason::kStop)));
+}
+
+TEST(RetryPolicyTest, DelayIsBoundedAndHonorsRetryAfter) {
+  RetryPolicy policy;
+  std::mt19937 random(7);
+  for (int retry = 0; retry < 8; ++retry) {
+    const std::int64_t delay = RetryDelayMs(policy, retry, 0, random);
+    EXPECT_GE(delay, policy.base_delay_ms / 2);
+    EXPECT_LE(delay, policy.max_delay_ms);
+  }
+  EXPECT_EQ(RetryDelayMs(policy, 0, 45000, random), 45000);
+}
+
+TEST(RetryPolicyTest, MapsFailuresToProtocolCodes) {
+  EXPECT_EQ(FailureCode(Error(401, "x")), "LLM_AUTH_ERROR");
+  EXPECT_EQ(FailureCode(Error(429, "x")), "LLM_RATE_LIMITED");
+  EXPECT_EQ(FailureCode(Error(402, "x")), "LLM_CREDITS_EXHAUSTED");
+  EXPECT_EQ(FailureCode(Error(500, "x")), "LLM_UPSTREAM_ERROR");
+}
+
+TEST(TurnFailureTest, AReplayResendsTheFailedRequestOnceWithoutTheBeforeCallHooks) {
+  int before_calls = 0;
+  int asked = 0;
+  agent_extension::AgentExtension extension{
+      "test-failure", "", [&](agent_extension::ExtensionApi& api) {
+        api.BeforeLlmCallHandler([&](const agent_extension::BeforeLlmCallInput&) {
+          ++before_calls;
+          return agent_extension::BeforeLlmCallDecision{};
+        });
+        api.TurnFailureHandler([&](const agent_extension::TurnFailureEvent&) {
+          ++asked;
+          return asked == 1 ? agent_extension::TurnFailureDecision::Recover("bunny_resend", true)
+                            : agent_extension::TurnFailureDecision::Continue();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(extension);
+  RecordingProvider provider({
+      Error(400, "bad request"),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.final_text, "done");
+  EXPECT_EQ(asked, 1);
+  EXPECT_EQ(before_calls, 1);
+  // The resent request is the failed one as it was sent.
+  ASSERT_EQ(provider.requests.size(), 2u);
+  ASSERT_EQ(provider.requests[1].size(), provider.requests[0].size());
+  EXPECT_EQ(std::get<agent_runtime::UserMessage>(provider.requests[1][0]).text, "question");
+  // The failed response is dropped from the history, as a retried one is.
+  EXPECT_EQ(context.messages.size(), 2u);
+}
+
+TEST(TurnFailureTest, ARecoveryThatIsNotAReplayRunsTheBeforeCallHooksAgain) {
+  int before_calls = 0;
+  int asked = 0;
+  agent_extension::AgentExtension extension{
+      "test-failure", "", [&](agent_extension::ExtensionApi& api) {
+        api.BeforeLlmCallHandler([&](const agent_extension::BeforeLlmCallInput&) {
+          ++before_calls;
+          return agent_extension::BeforeLlmCallDecision{};
+        });
+        api.TurnFailureHandler([&](const agent_extension::TurnFailureEvent&) {
+          ++asked;
+          return asked == 1
+                     ? agent_extension::TurnFailureDecision::Recover("bunny_emergency_rebuild", false)
+                     : agent_extension::TurnFailureDecision::Continue();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(extension);
+  RecordingProvider provider({
+      Error(400, "bad request"),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(before_calls, 2);
+  EXPECT_EQ(context.messages.size(), 2u);
+}
+
+TEST(TurnFailureTest, RecoveriesAreBoundedPerTurnAndThenTheFailureEndsTheTurn) {
+  int asked = 0;
+  agent_extension::AgentExtension extension{
+      "test-failure", "", [&](agent_extension::ExtensionApi& api) {
+        api.TurnFailureHandler([&](const agent_extension::TurnFailureEvent&) {
+          ++asked;
+          return agent_extension::TurnFailureDecision::Recover("bunny_resend", true);
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(extension);
+  // The hook asks every time; the fifth failure is not offered again (4 recoveries per Turn).
+  RecordingProvider provider({
+      Error(400, "bad request"),
+      Error(400, "bad request"),
+      Error(400, "bad request"),
+      Error(400, "bad request"),
+      Error(400, "bad request"),
+  });
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(result.error.code, "INTERNAL");
+  EXPECT_EQ(asked, 4);
+  EXPECT_EQ(provider.requests.size(), 5u);
+}
+
+TEST(TurnFailureTest, WithoutARecoveryTheFailureEndsTheTurnAsItDoesToday) {
+  agent_extension::AgentExtension extension{
+      "test-failure", "", [](agent_extension::ExtensionApi& api) {
+        api.BeforeLlmCallHandler([](const agent_extension::BeforeLlmCallInput&) {
+          return agent_extension::BeforeLlmCallDecision{};
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(extension);
+  RecordingProvider provider({Error(400, "bad request")});
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(provider.requests.size(), 1u);
+  EXPECT_EQ(context.messages.size(), 2u);
+}
+
+TEST(TurnFailureTest, RestoreEndsTheTurnWithTheFailureTheRecoveryReplaced) {
+  int asked = 0;
+  agent_extension::AgentExtension extension{
+      "test-failure", "", [&](agent_extension::ExtensionApi& api) {
+        api.TurnFailureHandler([&](const agent_extension::TurnFailureEvent&) {
+          ++asked;
+          // The repeated call fails for a reason of the host's own: report the failure the
+          // recovery replaced instead of it (Pi's `restore`, spec 2.3, 3.7).
+          return asked == 1 ? agent_extension::TurnFailureDecision::Recover("bunny_emergency_rebuild",
+                                                                            false)
+                            : agent_extension::TurnFailureDecision::Restore();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(extension);
+  RecordingProvider provider({
+      Error(500, "upstream error"),
+      Error(400, "bad request"),
+  });
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  // One physical attempt per failure: the 5xx retry loop would consume the script's second entry.
+  options.retry.max_retries = 0;
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  const TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(asked, 2);
+  // The restored failure is the one the first recovery replaced, not the retry's.
+  EXPECT_EQ(result.error.code, "LLM_UPSTREAM_ERROR");
+  EXPECT_EQ(result.error.message, "upstream error");
+}
+
+TEST(TurnFailureTest, AnAfterLlmRejectionIsOfferedToTheHookWithItsReason) {
+  int asked = 0;
+  std::string seen_reason;
+  agent_extension::AgentExtension failing{"test-reject", "",
+                                          [](agent_extension::ExtensionApi& api) {
+                                            api.AfterLlmCallHandler(
+                                                [](const agent_extension::AfterLlmCallEvent& event) {
+                                                  if (event.message != nullptr &&
+                                                      !agent_runtime::ToolCalls(*event.message)
+                                                           .empty()) {
+                                                    // A rejected response keeps a tool call that
+                                                    // must never run.
+                                                    return agent_extension::LlmDecision::Fail(
+                                                        "request_media");
+                                                  }
+                                                  return agent_extension::LlmDecision::Continue();
+                                                });
+                                          }};
+  agent_extension::AgentExtension recovering{
+      "test-failure", "", [&](agent_extension::ExtensionApi& api) {
+        api.TurnFailureHandler([&](const agent_extension::TurnFailureEvent& event) {
+          ++asked;
+          if (event.kind != agent_extension::TurnFailureReasonKind::kResponseRejected) {
+            return agent_extension::TurnFailureDecision::Continue();
+          }
+          seen_reason = event.reason;
+          return asked == 1 ? agent_extension::TurnFailureDecision::Recover("bunny_resend", true)
+                            : agent_extension::TurnFailureDecision::Continue();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(failing);
+  extensions.Add(recovering);
+  RecordingProvider provider({
+      Reply({ToolCallBlock{"id-1", "echo", nlohmann::json{{"text", "x"}}}}, StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  tools.Add(std::unique_ptr<Tool>(new EchoTool()));
+  const TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.final_text, "done");
+  EXPECT_EQ(asked, 1);
+  EXPECT_EQ(seen_reason, "request_media");
+}
+
+TEST(TurnFailureTest, ARestoreWithoutAReplacedFailureLeavesTheFailureAsItIs) {
+  agent_extension::AgentExtension extension{
+      "test-failure", "", [](agent_extension::ExtensionApi& api) {
+        api.TurnFailureHandler([](const agent_extension::TurnFailureEvent&) {
+          return agent_extension::TurnFailureDecision::Restore();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(extension);
+  RecordingProvider provider({Error(503, "bad gateway")});
+  agent_runtime::Context context;
+  context.messages.push_back(agent_runtime::UserMessage{"question", 1});
+  TurnOptions options = Options();
+  options.retry.max_retries = 0;
+  options.extensions = &extensions;
+  ToolRegistry tools;
+  const TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(result.error.code, "LLM_UPSTREAM_ERROR");
+  EXPECT_EQ(result.error.message, "bad gateway");
+}
+
+}  // namespace
+}  // namespace mcode::agent_core
