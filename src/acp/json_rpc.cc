@@ -114,7 +114,8 @@ void Connection::Respond(const nlohmann::json& id, const nlohmann::json& result)
 }
 
 void Connection::RespondError(const nlohmann::json& id, const RpcError& error) {
-  if (id.is_null()) return;
+  // A parse error has no recoverable request id and must use JSON-RPC's null id.
+  if (id.is_null() && error.code != kParseError) return;
   nlohmann::json message{{"jsonrpc", "2.0"}, {"id", id}, {"error", error.ToJson()}};
   std::lock_guard<std::mutex> lock(write_mutex_);
   out_ << message.dump() << '\n';

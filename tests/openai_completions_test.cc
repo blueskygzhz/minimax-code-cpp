@@ -120,6 +120,50 @@ TEST(OpenAICompletionsStreamTest, AssemblesTextThinkingToolCallsAndUsage) {
   EXPECT_EQ(calls[0]->arguments["path"], "a");
 }
 
+TEST(OpenAICompletionsStreamTest, ReasoningFieldsUseFirstNonEmptySupportedField) {
+  std::string thinking;
+  StreamCallbacks callbacks;
+  callbacks.on_thinking_delta = [&](const std::string& delta) { thinking += delta; };
+
+  AssistantMessage message = Feed({
+      R"({"choices":[{"delta":{"reasoning_content":"primary","reasoning":"duplicate","reasoning_text":"duplicate"}}]})",
+      R"({"choices":[{"delta":{"reasoning":"fallback"}}]})",
+      R"({"choices":[{"delta":{"reasoning_text":"last fallback"}}]})",
+      R"({"choices":[{"delta":{},"finish_reason":"stop"}]})",
+      "[DONE]",
+  }, callbacks);
+
+  EXPECT_EQ(thinking, "primaryfallbacklast fallback");
+  ASSERT_EQ(message.content.size(), 1u);
+  EXPECT_EQ(std::get<ThinkingBlock>(message.content[0]).thinking, thinking);
+}
+
+TEST(OpenAICompletionsStreamTest, UsesPromptCacheHitTokensFallback) {
+  AssistantMessage message = Feed({
+      R"({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_cache_hit_tokens":3,"prompt_tokens_details":{"cached_tokens":null}}})",
+      "[DONE]",
+  });
+
+  EXPECT_EQ(message.usage.input, 7);
+  EXPECT_EQ(message.usage.cache_read, 3);
+  EXPECT_EQ(message.usage.cache_write, 0);
+  EXPECT_EQ(message.usage.output, 4);
+  EXPECT_EQ(message.usage.total_tokens, 14);
+}
+
+TEST(OpenAICompletionsStreamTest, PromptTokenDetailsOverrideCacheFallbackAndSubtractWrites) {
+  AssistantMessage message = Feed({
+      R"({"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":4,"prompt_cache_hit_tokens":2,"prompt_tokens_details":{"cached_tokens":4,"cache_write_tokens":3}}})",
+      "[DONE]",
+  });
+
+  EXPECT_EQ(message.usage.input, 3);
+  EXPECT_EQ(message.usage.cache_read, 4);
+  EXPECT_EQ(message.usage.cache_write, 3);
+  EXPECT_EQ(message.usage.output, 4);
+  EXPECT_EQ(message.usage.total_tokens, 14);
+}
+
 TEST(OpenAICompletionsStreamTest, ReportsProviderErrorChunks) {
   AssistantMessage message = Feed({"{\"error\":{\"message\":\"bad key\"}}"});
   EXPECT_EQ(message.stop_reason, StopReason::kError);

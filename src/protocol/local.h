@@ -107,6 +107,9 @@ struct SessionMetadata {
   std::string agent_name = "MiniMax Code";
   std::string title;
   SessionKind kind = SessionKind::kConversation;
+  // Preserve absent kind metadata so lightweight root checks can fail closed;
+  // the conversation default remains available to existing consumers.
+  bool has_session_kind = true;
   SessionTypeView type = SessionTypeView::kRoot;
   SessionStatusView status = SessionStatusView::kStarted;
   SessionActivityState activity = SessionActivityState::kIdle;

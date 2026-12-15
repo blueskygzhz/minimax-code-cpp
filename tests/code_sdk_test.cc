@@ -1,8 +1,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -51,6 +53,25 @@ class ScopedCwd {
 
  private:
   fs::path saved_;
+};
+
+class ScopedEnvironmentVariable {
+ public:
+  ScopedEnvironmentVariable(const std::string& name, const std::string& value) : name_(name) {
+    if (const char* previous = std::getenv(name_.c_str())) previous_ = previous;
+    setenv(name_.c_str(), value.c_str(), 1);
+  }
+  ~ScopedEnvironmentVariable() {
+    if (previous_) {
+      setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
 };
 
 double SecondsSince(Clock::time_point start) {
@@ -284,6 +305,112 @@ TEST_F(CodeSdkTest, ThreadRunsATurnAndMergesItems) {
   EXPECT_NE(args.find("--output-format=stream-json"), std::string::npos);
 }
 
+TEST_F(CodeSdkTest, ThreadDeduplicatesSnapshotsAndIgnoresUnknownItemTypes) {
+  const std::string item_events =
+      std::string(kStartedLine) + "\n" +
+      R"({"schemaVersion":1,"sequence":2,"timestampMs":2,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"item.started","item":{"id":"m1","type":"agent_message","content":"snapshot"}})" +
+      "\n" +
+      R"({"schemaVersion":1,"sequence":3,"timestampMs":3,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"item.updated","item":{"id":"m1","type":"agent_message","content":"snapshot"}})" +
+      "\n" +
+      R"({"schemaVersion":1,"sequence":4,"timestampMs":4,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"item.started","item":{"id":"m2","type":"agent_message","contentDelta":"ha"}})" +
+      "\n" +
+      R"({"schemaVersion":1,"sequence":5,"timestampMs":5,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"item.updated","item":{"id":"m2","type":"agent_message","contentDelta":"ha"}})" +
+      "\n" +
+      R"({"schemaVersion":1,"sequence":6,"timestampMs":6,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"item.started","item":{"id":"future","type":"future_item","content":"ignored"}})" +
+      "\n" +
+      R"({"schemaVersion":1,"sequence":7,"timestampMs":7,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"item.completed","item":{"id":"m1","type":"agent_message","content":"snapshot"}})" +
+      "\n" +
+      R"({"schemaVersion":1,"sequence":8,"timestampMs":8,"runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","type":"exec.completed","result":{"schemaVersion":1,"type":"exec.result","runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","status":"succeeded","durationMs":12,"output":"hello"}})" +
+      "\n";
+  const std::string stub = WriteStub("items.sh", Emit(item_events) + "exit 0");
+  ClientOptions client;
+  client.bin = stub;
+  MCode sdk(client);
+
+  std::vector<int> sequences;
+  const Turn turn = sdk.NewThread(ThreadOptions{}).Run(
+      "hi", {}, [&](const nlohmann::json& event) {
+        sequences.push_back(event.value("sequence", 0));
+      });
+
+  EXPECT_EQ(sequences, (std::vector<int>{1, 2, 4, 5, 6, 7, 8}));
+  ASSERT_EQ(turn.items.size(), 2u);
+  EXPECT_EQ(turn.items[0].id, "m1");
+  EXPECT_EQ(turn.items[0].text, "snapshot");
+  EXPECT_EQ(turn.items[1].id, "m2");
+  EXPECT_EQ(turn.items[1].text, "haha");
+}
+
+TEST_F(CodeSdkTest, ThreadRunsAreExclusiveAndBusyClearsAfterSuccess) {
+  const fs::path ready = root_ / "busy.ready";
+  const fs::path gate = root_ / "busy.gate";
+  ClientOptions client;
+  client.bin = WriteStub("busy.sh", "cat > /dev/null\n: > \"" + ready.string() + "\"\n"
+                                           "while [ ! -f \"" + gate.string() + "\" ]; do sleep 0.01; done\n" +
+                                           SuccessStdout() + "exit 0");
+  MCode sdk(client);
+  Thread thread = sdk.ResumeThread("sess_1", ThreadOptions{});
+  std::atomic<bool> first_succeeded{false};
+  std::atomic<bool> competitor_finished_before_release{false};
+  std::atomic<bool> competitor_was_busy{false};
+  std::thread first([&]() {
+    try {
+      first_succeeded.store(thread.Run("first").status == "succeeded");
+    } catch (...) {
+    }
+  });
+  WaitForFile(ready);
+
+  std::thread competitor([&]() {
+    try {
+      thread.Run("second");
+    } catch (const Error& error) {
+      competitor_was_busy.store(error.kind() == ErrorKind::kInvocation &&
+                                std::string(error.what()).find("already has a Turn") !=
+                                    std::string::npos);
+    } catch (...) {
+    }
+    competitor_finished_before_release.store(true);
+  });
+  const Clock::time_point deadline = Clock::now() + std::chrono::seconds(2);
+  while (!competitor_finished_before_release.load() && Clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  const bool rejected_while_busy = competitor_finished_before_release.load();
+  WriteText(gate, "go");
+  first.join();
+  competitor.join();
+
+  EXPECT_TRUE(rejected_while_busy);
+  EXPECT_TRUE(competitor_was_busy.load());
+  EXPECT_TRUE(first_succeeded.load());
+  EXPECT_EQ(thread.Run("after success").status, "succeeded");
+}
+
+TEST_F(CodeSdkTest, RunFailureReleasesThreadForTheNextRun) {
+  const fs::path count_file = root_ / "run-count.txt";
+  const std::string failed_result =
+      R"({"schemaVersion":1,"type":"exec.result","runId":"exec_1","sessionId":"sess_1","turnId":"turn_1","status":"failed","durationMs":1,"error":{"category":"runtime","code":"FAILED","message":"failed"}})";
+  const std::string script =
+      "cat > /dev/null\ncount=0\nif [ -f \"" + count_file.string() + "\" ]; then count=$(cat \"" +
+      count_file.string() + "\"); fi\ncount=$((count + 1))\nprintf '%s\\n' \"$count\" > \"" +
+      count_file.string() + "\"\nif [ \"$count\" -eq 1 ]; then\n" +
+      Emit(std::string(kStartedLine) + "\n" + CompletedLine(failed_result) + "\n") +
+      "exit 4\nfi\n" + SuccessStdout() + "exit 0";
+  ClientOptions client;
+  client.bin = WriteStub("failure-then-success.sh", script);
+  MCode sdk(client);
+  Thread thread = sdk.NewThread(ThreadOptions{});
+
+  try {
+    thread.Run("fail first");
+    FAIL() << "expected the first Run to fail";
+  } catch (const Error& error) {
+    EXPECT_EQ(error.kind(), ErrorKind::kRun);
+  }
+  EXPECT_EQ(thread.Run("retry").status, "succeeded");
+}
+
 TEST_F(CodeSdkTest, TurnFieldsComeOnlyFromTheExecResult) {
   // turn.completed carries a duration and usage, but the Turn reports what exec.completed says,
   // as packages/code-sdk/src/thread.ts does.
@@ -486,6 +613,13 @@ TEST_F(CodeSdkTest, CancelSendsSigtermAndKeepsTheCancelledResult) {
   ASSERT_TRUE(failure->result().has_value());
   EXPECT_EQ(failure->result()->status, "cancelled");
   EXPECT_EQ(failure->session_id(), "sess_1");
+
+  try {
+    thread.RunWithAbort("already cancelled", {}, nullptr, &abort);
+    FAIL() << "expected the pre-start cancellation to be reported";
+  } catch (const Error& error) {
+    EXPECT_EQ(error.kind(), ErrorKind::kAbort);
+  }
 }
 
 TEST_F(CodeSdkTest, CancelEscalatesToSigkillWhenTheCliIgnoresSigterm) {
@@ -526,6 +660,10 @@ TEST_F(CodeSdkTest, CancelledBeforeStartSpawnsNothing) {
   std::atomic<bool> abort{true};
   EXPECT_THROW(thread.RunWithAbort("hi", {}, nullptr, &abort), Error);
   EXPECT_FALSE(fs::exists(root_ / "args.txt"));
+
+  abort.store(false);
+  EXPECT_EQ(thread.RunWithAbort("retry", {}, nullptr, &abort).status, "succeeded");
+  EXPECT_TRUE(fs::exists(root_ / "args.txt"));
 }
 
 TEST_F(CodeSdkTest, LingeringCliAfterExecCompletedIsKilled) {
@@ -704,24 +842,25 @@ TEST_F(CodeSdkTest, CliResolutionFollowsBinThenMcodeBinThenPath) {
   // An explicit bin wins over MCODE_BIN, which wins over PATH.
   ClientOptions explicit_bin;
   explicit_bin.bin = good;
-  explicit_bin.env = {{"MCODE_BIN", (root_ / "missing").string()}};
+  explicit_bin.env = EnvironmentMap{{"MCODE_BIN", (root_ / "missing").string()}};
   EXPECT_EQ(MCode(explicit_bin).NewThread(ThreadOptions{}).Run("hi").status, "succeeded");
 
   // PATH is searched in the child's environment; the stub itself needs /usr/bin for `cat`.
   const std::string empty_path = (root_ / "empty").string() + ":/usr/bin:/bin";
   ClientOptions from_env;
-  from_env.env = {{"MCODE_BIN", good}, {"PATH", empty_path}};
+  from_env.env = EnvironmentMap{{"MCODE_BIN", good}, {"PATH", empty_path}};
   EXPECT_EQ(MCode(from_env).NewThread(ThreadOptions{}).Run("hi").status, "succeeded");
 
   WriteStub("bin/mcode", SuccessStdout() + "exit 0");
   ClientOptions from_path;
-  from_path.env = {{"PATH", (root_ / "bin").string() + ":/usr/bin:/bin"}};
+  from_path.env = EnvironmentMap{{"PATH", (root_ / "bin").string() + ":/usr/bin:/bin"}};
   EXPECT_EQ(MCode(from_path).NewThread(ThreadOptions{}).Run("hi").status, "succeeded");
 
   // A bad MCODE_BIN is an error, not a fallthrough to PATH.
   ClientOptions bad_env;
-  bad_env.env = {{"MCODE_BIN", (root_ / "missing").string()},
-                 {"PATH", (root_ / "bin").string() + ":/usr/bin:/bin"}};
+  bad_env.env = EnvironmentMap{
+      {"MCODE_BIN", (root_ / "missing").string()},
+      {"PATH", (root_ / "bin").string() + ":/usr/bin:/bin"}};
   try {
     MCode(bad_env).NewThread(ThreadOptions{}).Run("hi");
     FAIL() << "expected MCODE_BIN to be rejected";
@@ -737,7 +876,7 @@ TEST_F(CodeSdkTest, ProjectBinIsSearchedOnlyWhenResolveFromCwdIsSet) {
   ScopedCwd cwd(project / "sub" / "deeper");
 
   ClientOptions client;
-  client.env = {{"PATH", (root_ / "empty").string() + ":/usr/bin:/bin"}};
+  client.env = EnvironmentMap{{"PATH", (root_ / "empty").string() + ":/usr/bin:/bin"}};
   try {
     MCode(client).NewThread(ThreadOptions{}).Run("hi");
     FAIL() << "expected the project bin to be ignored by default";
@@ -747,6 +886,37 @@ TEST_F(CodeSdkTest, ProjectBinIsSearchedOnlyWhenResolveFromCwdIsSet) {
 
   client.resolve_from_cwd = true;
   EXPECT_EQ(MCode(client).NewThread(ThreadOptions{}).Run("hi").status, "succeeded");
+}
+
+TEST_F(CodeSdkTest, EnvironmentUnsetInheritsAndProvidedMapReplacesCompletely) {
+  constexpr char kParentSentinel[] = "MCODE_SDK_ENV_PARENT_SENTINEL_79";
+  ScopedEnvironmentVariable sentinel(kParentSentinel, "parent-only");
+
+  auto child_environment = [](const Environment& env) {
+    std::string output;
+    const ProcessResult process = ExecStream(
+        "/usr/bin/env", {}, "", "", env, 5000,
+        [&output](const std::string& line) {
+          output += line + "\n";
+          return LineAction::kContinue;
+        },
+        nullptr);
+    EXPECT_EQ(process.exit_code, 0);
+    return output;
+  };
+
+  const std::string inherited = child_environment(std::nullopt);
+  EXPECT_NE(inherited.find(std::string(kParentSentinel) + "=parent-only"),
+            std::string::npos);
+
+  const Environment specified = EnvironmentMap{{"MCODE_SDK_CHILD_ONLY", "child"}};
+  const std::string replaced = child_environment(specified);
+  EXPECT_EQ(replaced, "MCODE_SDK_CHILD_ONLY=child\n");
+  EXPECT_EQ(replaced.find(kParentSentinel), std::string::npos);
+  EXPECT_EQ(replaced.find("PATH="), std::string::npos);
+
+  const Environment empty = EnvironmentMap{};
+  EXPECT_TRUE(child_environment(empty).empty());
 }
 
 TEST_F(CodeSdkTest, EnvironmentOverridesReachTheChild) {

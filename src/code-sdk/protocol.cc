@@ -117,13 +117,33 @@ ExecResult ParseExecResult(const nlohmann::json& result) {
   return out;
 }
 
-void MergeItemEvent(const nlohmann::json& event, std::vector<ThreadItem>& items,
-                    std::string& last_message_id) {
-  if (!event.contains("item") || !event["item"].is_object()) return;
+bool MergeItemEvent(const nlohmann::json& event, std::vector<ThreadItem>& items,
+                    std::string& last_message_id,
+                    std::map<std::string, ItemSnapshotState>& snapshots) {
+  if (!event.contains("item") || !event["item"].is_object()) return true;
   const nlohmann::json& item = event["item"];
   const std::string id = item.value("id", std::string());
   const std::string type = item.value("type", std::string());
   const std::string event_type = event.value("type", std::string());
+  if (event_type != "item.started" && event_type != "item.updated" &&
+      event_type != "item.completed") {
+    return true;
+  }
+
+  const std::string snapshot = item.contains("contentDelta") ? std::string() : item.dump();
+  auto [snapshot_it, inserted] = snapshots.try_emplace(id);
+  ItemSnapshotState& snapshot_state = snapshot_it->second;
+  if (inserted) snapshot_state.type = type;
+  if (!inserted && event_type == "item.updated" && !snapshot.empty() &&
+      !snapshot_state.completed && snapshot_state.snapshot == snapshot) {
+    return false;
+  }
+  snapshot_state.snapshot = snapshot;
+  if (event_type == "item.completed") snapshot_state.completed = true;
+  if (snapshot_state.type != "agent_message" && snapshot_state.type != "reasoning" &&
+      snapshot_state.type != "tool_call") {
+    return true;
+  }
 
   auto find = [&items, &id]() -> ThreadItem* {
     for (ThreadItem& existing : items) {
@@ -156,10 +176,11 @@ void MergeItemEvent(const nlohmann::json& event, std::vector<ThreadItem>& items,
   }
   if (event_type == "item.completed") {
     target->incomplete = false;
-  } else if (event_type == "item.started") {
+  } else if (!snapshot_state.completed) {
     target->incomplete = true;
   }
   if (target->kind == ThreadItem::Kind::kAgentMessage) last_message_id = id;
+  return true;
 }
 
 }  // namespace mcode::sdk

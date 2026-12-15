@@ -1,6 +1,7 @@
 #include "agent-core/turn_runner.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <optional>
 #include <thread>
@@ -77,6 +78,29 @@ struct Attempt {
   std::optional<LoopTrip> loop;
 };
 
+bool IsEmptyResponse(const ar::AssistantMessage& message) {
+  if (message.stop_reason != ar::StopReason::kStop) return false;
+  for (const ar::ContentBlock& block : message.content) {
+    if (std::holds_alternative<ar::ToolCallBlock>(block)) return false;
+    const auto* text = std::get_if<ar::TextBlock>(&block);
+    if (text != nullptr &&
+        std::any_of(text->text.begin(), text->text.end(), [](unsigned char ch) {
+          return std::isspace(ch) == 0;
+        })) {
+      return false;
+    }
+  }
+  const bool reply_counts_tokens =
+      message.api == "anthropic-messages" || message.api == "openai-responses" ||
+      message.api == "openai-codex-responses";
+  if (reply_counts_tokens &&
+      (message.usage.input > 0 || message.usage.output > 0 || message.usage.cache_read > 0 ||
+       message.usage.cache_write > 0)) {
+    return false;
+  }
+  return true;
+}
+
 Attempt StreamOnce(ar::Provider& provider, const ar::ModelConfig& model,
                    const ar::Context& context, const TurnEvents& events) {
   Attempt attempt;
@@ -139,7 +163,6 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
 
   std::mt19937 random = options.random_seed != 0 ? std::mt19937(options.random_seed)
                                                  : std::mt19937(std::random_device{}());
-  const std::int64_t started_ms = NowEpochMs();
   // The turn-failure recoveries of this Turn, the failed request a resend repeats (3.4), and the
   // failure the latest recovery replaced (a `restore` reports it).
   int turn_failure_recoveries = 0;
@@ -263,22 +286,62 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       if (budget.disable_reasoning) call_model.effort.clear();
     }
     Attempt attempt;
+    int empty_retries_used = 0;
+    std::optional<std::int64_t> retry_started_ms;
     for (int retry = 0;; ++retry) {
+      if (Cancelled(options) || TimedOut(options)) break;
       attempt = StreamOnce(provider, call_model, request, events);
       const ar::AssistantMessage& message = attempt.message;
-      if (message.stop_reason != ar::StopReason::kError || attempt.loop) break;
-      if (attempt.emitted || !IsRetryableFailure(message)) break;
+      if (message.stop_reason != ar::StopReason::kError || attempt.loop) {
+        // Empty replies are a layer-owned recoverable failure, but only before
+        // any callback has made output visible to the caller.
+        if (!IsEmptyResponse(message) || attempt.emitted || Cancelled(options) || TimedOut(options) ||
+            empty_retries_used >= options.retry.empty_retries) {
+          break;
+        }
+      } else if (attempt.emitted || !IsRetryableFailure(message) || Cancelled(options) ||
+                 TimedOut(options)) {
+        break;
+      }
       if (retry >= options.retry.max_retries) break;
-      const std::int64_t elapsed = NowEpochMs() - started_ms;
-      if (elapsed >= options.retry.max_elapsed_ms) break;
 
-      const std::int64_t delay =
-          RetryDelayMs(options.retry, retry, message.retry_after_ms, random);
+      const std::int64_t failure_at_ms = NowEpochMs();
+      retry_started_ms = retry_started_ms.value_or(failure_at_ms);
+      const std::int64_t elapsed_ms = std::max<std::int64_t>(0, failure_at_ms - *retry_started_ms);
+      std::int64_t remaining_ms = options.retry.max_elapsed_ms - elapsed_ms;
+      if (options.deadline_ms) {
+        remaining_ms = std::min(remaining_ms, *options.deadline_ms - failure_at_ms);
+      }
+      if (remaining_ms <= 0) break;
+
+      const bool empty_response = IsEmptyResponse(message);
+      const std::int64_t delay = RetryDelayMs(
+          options.retry, retry, empty_response ? std::nullopt : message.retry_after_ms,
+          remaining_ms, random);
+      // Like the TS retry loop, do not start a retry whose wait reaches its
+      // deadline. RetryDelayMs still caps every wait to the remaining budget.
+      if (delay >= remaining_ms) break;
       result.retries += 1;
+      if (empty_response) ++empty_retries_used;
       if (events.on_retry) {
-        events.on_retry(retry + 1, delay, message.error_message.value_or("request failed"));
+        const std::string reason = empty_response ? "empty_response"
+                                                   : message.error_message.value_or("request failed");
+        events.on_retry(retry + 1, delay, reason);
       }
       if (!InterruptibleSleep(delay, options)) break;
+    }
+
+    if (Cancelled(options)) {
+      result.status = TurnStatus::kCancelled;
+      result.stop_reason = ar::StopReason::kAborted;
+      result.error = shared::RuntimeError("ABORTED", "Execution was cancelled.");
+      return result;
+    }
+    if (TimedOut(options)) {
+      result.status = TurnStatus::kTimeout;
+      result.stop_reason = ar::StopReason::kAborted;
+      result.error = shared::RuntimeError("TIMEOUT", "Run timed out.", true);
+      return result;
     }
 
     ar::AssistantMessage message = attempt.message;

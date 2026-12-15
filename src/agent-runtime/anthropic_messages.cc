@@ -2,6 +2,7 @@
 
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace mcode::agent_runtime {
@@ -22,12 +23,20 @@ StopReason MapStopReason(const std::string& reason, bool& is_error, std::string&
   if (reason == "end_turn" || reason == "stop_sequence") return StopReason::kStop;
   if (reason == "max_tokens") return StopReason::kLength;
   if (reason == "tool_use") return StopReason::kToolUse;
+  if (reason == "pause_turn") return StopReason::kStop;
   if (reason == "refusal") {
     is_error = true;
     error = "Model refused the request";
     return StopReason::kError;
   }
-  return StopReason::kStop;
+  if (reason == "sensitive") {
+    is_error = true;
+    error = "Anthropic marked the response as sensitive";
+    return StopReason::kError;
+  }
+  is_error = true;
+  error = "Unsupported Anthropic stop_reason: " + reason;
+  return StopReason::kError;
 }
 
 json ConvertAssistant(const AssistantMessage& message) {
@@ -35,11 +44,24 @@ json ConvertAssistant(const AssistantMessage& message) {
   for (const auto& block : message.content) {
     if (const auto* text = std::get_if<TextBlock>(&block)) {
       if (!text->text.empty()) content.push_back({{"type", "text"}, {"text", text->text}});
+    } else if (const auto* thinking = std::get_if<ThinkingBlock>(&block)) {
+      if (thinking->redacted) {
+        if (!thinking->thinking_signature) {
+          throw std::invalid_argument("redacted thinking block is missing opaque data");
+        }
+        content.push_back({{"type", "redacted_thinking"}, {"data", *thinking->thinking_signature}});
+      } else if (thinking->thinking_signature) {
+        content.push_back({{"type", "thinking"}, {"thinking", thinking->thinking},
+                           {"signature", *thinking->thinking_signature}});
+      } else if (!thinking->thinking.empty()) {
+        // Unsigned historical thinking cannot be replayed as a thinking block.
+        // Match pi-ai's fallback rather than silently dropping the content.
+        content.push_back({{"type", "text"}, {"text", thinking->thinking}});
+      }
     } else if (const auto* call = std::get_if<ToolCallBlock>(&block)) {
       content.push_back({{"type", "tool_use"}, {"id", call->id}, {"name", call->name},
                          {"input", call->arguments}});
     }
-    // Thinking blocks are not replayed; signatures are not captured yet.
   }
   return {{"role", "assistant"}, {"content", content}};
 }
@@ -92,7 +114,9 @@ class AnthropicMessagesSink : public StreamEventSink {
       if (block.type == "text") {
         out.content.push_back(TextBlock{block.text});
       } else if (block.type == "thinking") {
-        out.content.push_back(ThinkingBlock{block.text});
+        out.content.push_back(ThinkingBlock{block.text, block.signature, false});
+      } else if (block.type == "redacted_thinking") {
+        out.content.push_back(ThinkingBlock{"[Reasoning redacted]", block.data, true});
       } else if (block.type == "tool_use") {
         ToolCallBlock call;
         call.id = block.id;
@@ -107,19 +131,25 @@ class AnthropicMessagesSink : public StreamEventSink {
       out.error_message = error_;
       return out;
     }
+    if (!message_started_) {
+      out.stop_reason = StopReason::kError;
+      out.error_message = "Anthropic stream ended without message_start";
+      return out;
+    }
     if (!done_) {
       out.stop_reason = StopReason::kError;
       out.error_message = "Anthropic stream ended before message_stop";
       return out;
     }
-    if (stop_reason_.has_value()) {
-      bool is_error = false;
-      std::string error;
-      out.stop_reason = MapStopReason(*stop_reason_, is_error, error);
-      if (is_error) out.error_message = error;
-    } else {
-      out.stop_reason = StopReason::kStop;
+    if (!stop_reason_ || stop_reason_->empty()) {
+      out.stop_reason = StopReason::kError;
+      out.error_message = "Anthropic stream ended without stop_reason";
+      return out;
     }
+    bool is_error = false;
+    std::string error;
+    out.stop_reason = MapStopReason(*stop_reason_, is_error, error);
+    if (is_error) out.error_message = error;
     return out;
   }
 
@@ -130,10 +160,16 @@ class AnthropicMessagesSink : public StreamEventSink {
     std::string id;
     std::string name;
     std::string partial_json;
+    std::optional<std::string> signature;
+    std::string data;
   };
 
   void OnMessageStart(const json& payload) {
-    if (!payload.contains("message") || !payload["message"].is_object()) return;
+    if (!payload.contains("message") || !payload["message"].is_object()) {
+      error_ = "Anthropic message_start is missing its message object";
+      return;
+    }
+    message_started_ = true;
     const json& message = payload["message"];
     if (message.contains("usage") && message["usage"].is_object()) {
       const json& usage = message["usage"];
@@ -145,13 +181,30 @@ class AnthropicMessagesSink : public StreamEventSink {
 
   void OnBlockStart(const json& payload) {
     const std::size_t index = payload.value("index", 0);
-    if (!payload.contains("content_block") || !payload["content_block"].is_object()) return;
+    if (!payload.contains("content_block") || !payload["content_block"].is_object()) {
+      error_ = "Anthropic content_block_start is missing its content_block object";
+      return;
+    }
     const json& source = payload["content_block"];
     Block block;
     block.type = source.value("type", std::string());
     block.text = source.value("text", source.value("thinking", std::string()));
     block.id = source.value("id", std::string());
     block.name = source.value("name", std::string());
+    if (block.type == "thinking" && source.contains("signature")) {
+      if (!source["signature"].is_string()) {
+        error_ = "Anthropic thinking signature is not a string";
+        return;
+      }
+      block.signature = source["signature"].get<std::string>();
+    }
+    if (block.type == "redacted_thinking") {
+      if (!source.contains("data") || !source["data"].is_string()) {
+        error_ = "Anthropic redacted_thinking block is missing opaque data";
+        return;
+      }
+      block.data = source["data"].get<std::string>();
+    }
     if (block.type == "tool_use" && source.contains("input") && source["input"].is_object() &&
         !source["input"].empty()) {
       block.partial_json = source["input"].dump();
@@ -176,6 +229,13 @@ class AnthropicMessagesSink : public StreamEventSink {
       const std::string piece = delta.value("thinking", std::string());
       block.text += piece;
       if (!piece.empty() && callbacks_.on_thinking_delta) callbacks_.on_thinking_delta(piece);
+    } else if (type == "signature_delta" && block.type == "thinking") {
+      if (!delta.contains("signature") || !delta["signature"].is_string()) {
+        error_ = "Anthropic signature_delta is missing its signature";
+        return;
+      }
+      if (!block.signature) block.signature = std::string();
+      *block.signature += delta["signature"].get<std::string>();
     } else if (type == "input_json_delta") {
       block.partial_json += delta.value("partial_json", std::string());
     }
@@ -207,6 +267,7 @@ class AnthropicMessagesSink : public StreamEventSink {
   Usage usage_;
   std::optional<std::string> stop_reason_;
   std::string error_;
+  bool message_started_ = false;
   bool done_ = false;
 };
 

@@ -1,7 +1,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -15,6 +18,26 @@
 namespace mcode::config {
 namespace fs = std::filesystem;
 namespace {
+
+class ScopedEnvironmentVariable {
+ public:
+  explicit ScopedEnvironmentVariable(std::string name) : name_(std::move(name)) {
+    if (const char* value = std::getenv(name_.c_str()); value != nullptr) previous_ = value;
+  }
+  ~ScopedEnvironmentVariable() {
+    if (previous_) {
+      setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  void Set(const std::string& value) { setenv(name_.c_str(), value.c_str(), 1); }
+  void Unset() { unsetenv(name_.c_str()); }
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
+};
 
 class ConfigTest : public ::testing::Test {
  protected:
@@ -129,6 +152,53 @@ TEST_F(ConfigTest, MissingDefaultConfigIsNotAnError) {
 TEST_F(ConfigTest, ResolvesDataDirFromEnvironment) {
   std::string error;
   EXPECT_EQ(ResolveDataDir(std::nullopt, error), root_);
+}
+
+TEST_F(ConfigTest, ResolvesProfileDataDirWithTuiPriorityAndValidation) {
+  ScopedEnvironmentVariable data_dir("MINIMAX_DATA_DIR");
+  ScopedEnvironmentVariable home("HOME");
+  ScopedEnvironmentVariable profile("MINIMAX_PROFILE");
+  data_dir.Unset();
+  home.Set(root_.string());
+  profile.Set("environment");
+
+  std::string error;
+  EXPECT_EQ(ResolveDataDir(std::nullopt, error), root_ / ".minimax-environment");
+  EXPECT_TRUE(error.empty());
+  EXPECT_EQ(ResolveDataDir(std::string("explicit"), error), root_ / ".minimax-explicit");
+  EXPECT_EQ(ResolveDataDir(std::string("default"), error), root_ / ".minimax");
+
+  const std::vector<std::string> valid_profiles = {"a", "A9", "a.b", "a_b", "a-b",
+                                                    std::string(64, 'z')};
+  for (const std::string& valid : valid_profiles) {
+    EXPECT_EQ(ResolveDataDir(valid, error), root_ / (".minimax-" + valid)) << valid;
+    EXPECT_TRUE(error.empty()) << valid;
+  }
+
+  const std::vector<std::string> invalid = {"",         "-x",         "a..b",     "name.",
+                                            "name ",    "a b",        "a/b",      "a\\b",
+                                            "CON",      "con.txt",    "COM1",     "lpt9.log",
+                                            std::string(65, 'a')};
+  for (const std::string& name : invalid) {
+    EXPECT_TRUE(ResolveDataDir(name, error).empty()) << name;
+    EXPECT_NE(error.find("--profile"), std::string::npos) << name << ": " << error;
+
+    if (!name.empty()) {
+      profile.Set(name);
+      EXPECT_TRUE(ResolveDataDir(std::nullopt, error).empty()) << name;
+      EXPECT_NE(error.find("MINIMAX_PROFILE"), std::string::npos) << name << ": " << error;
+    }
+  }
+  profile.Set("");
+  EXPECT_EQ(ResolveDataDir(std::nullopt, error), root_ / ".minimax");
+
+  profile.Set("../ignored-by-data-dir-override");
+  data_dir.Set((root_ / "override").string());
+  EXPECT_EQ(ResolveDataDir(std::nullopt, error), root_ / "override");
+  EXPECT_TRUE(error.empty());
+  EXPECT_EQ(ResolveDataDir(std::string("valid-cli"), error), root_ / "override");
+  EXPECT_TRUE(ResolveDataDir(std::string("../invalid"), error).empty());
+  EXPECT_NE(error.find("--profile"), std::string::npos);
 }
 
 TEST(ModelCatalogTest, ShipsTheMiniMaxRoster) {

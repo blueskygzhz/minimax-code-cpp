@@ -6,6 +6,7 @@
 // with Retry-After taking precedence.
 
 #include <cstdint>
+#include <optional>
 #include <random>
 #include <string>
 
@@ -18,6 +19,7 @@ struct RetryPolicy {
   std::int64_t base_delay_ms = 5000;
   std::int64_t max_delay_ms = 30000;
   std::int64_t max_elapsed_ms = 300000;
+  int empty_retries = 2;  // Bounded empty replies, charged to max_retries as well.
 };
 
 // Whether the failed attempt may be retried. Transport failures (no status),
@@ -25,11 +27,17 @@ struct RetryPolicy {
 // invalid-request and stream-contract failures are not.
 bool IsRetryableFailure(const agent_runtime::AssistantMessage& message);
 
-// Equal jitter: half of the exponential step is fixed, half is random. A
-// provider Retry-After wins; the result is never below it and never above
-// `policy.max_delay_ms` unless Retry-After itself is larger.
+// Equal jitter: half of the exponential step is fixed, half is random. Server
+// waits are capped at the TS policy limit and the caller's remaining deadline.
+// The integer overload preserves the prior convention that zero means absent.
 std::int64_t RetryDelayMs(const RetryPolicy& policy, int retry_index,
-                          std::int64_t retry_after_ms, std::mt19937& random);
+                          std::int64_t retry_after_ms,
+                          std::int64_t remaining_deadline_ms,
+                          std::mt19937& random);
+std::int64_t RetryDelayMs(const RetryPolicy& policy, int retry_index,
+                          std::optional<std::int64_t> retry_after_ms,
+                          std::int64_t remaining_deadline_ms,
+                          std::mt19937& random);
 
 // Protocol error code for a failed message (LLM_AUTH_ERROR, LLM_RATE_LIMITED,
 // LLM_CREDITS_EXHAUSTED, LLM_UPSTREAM_ERROR, ...).

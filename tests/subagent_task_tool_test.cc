@@ -79,6 +79,26 @@ TEST(SubagentTaskToolTest, DefinitionMatchesTheReferenceTool) {
   EXPECT_TRUE(definition.schema["properties"].contains("effort"));
 }
 
+TEST(SubagentTaskToolTest, GeneratedDescriptionsIncludeTheirCompleteTails) {
+  const std::string task_description = TaskToolDescription();
+  EXPECT_NE(task_description.find("## Context and results"), std::string::npos);
+  EXPECT_NE(task_description.find("## Execution and continuation"), std::string::npos);
+  constexpr char kTaskTail[] = "Start a new task for independent work needing fresh context.";
+  ASSERT_GE(task_description.size(), sizeof(kTaskTail) - 1);
+  EXPECT_EQ(task_description.compare(task_description.size() - (sizeof(kTaskTail) - 1),
+                                     sizeof(kTaskTail) - 1, kTaskTail),
+            0);
+
+  const std::string append_description = TaskAppendToolDescription();
+  EXPECT_NE(append_description.find("An activated append can return SUBAGENT_CONCURRENCY_LIMIT"),
+            std::string::npos);
+  constexpr char kAppendTail[] = "session_send to reach a Session by session_id instead.";
+  ASSERT_GE(append_description.size(), sizeof(kAppendTail) - 1);
+  EXPECT_EQ(append_description.compare(append_description.size() - (sizeof(kAppendTail) - 1),
+                                       sizeof(kAppendTail) - 1, kAppendTail),
+            0);
+}
+
 TEST(SubagentTaskToolTest, RunsTheChildInTheForegroundAndReportsItsAnswer) {
   ScriptedHost host(Completed("the child answer"));
   DelegationRuntime runtime(host.Make());

@@ -7,6 +7,7 @@
 
 #include "agent-core/retry.h"
 #include "agent-core/turn_runner.h"
+#include "agent-runtime/http.h"
 #include "agent-extension/api.h"
 #include "agent-extension/output_limit_recovery.h"
 
@@ -116,6 +117,53 @@ TurnOptions Options() {
   options.random_seed = 42;
   return options;
 }
+
+AssistantMessage EmptyReply(const std::string& api = {}) {
+  AssistantMessage message = Reply({}, StopReason::kStop);
+  message.api = api;
+  return message;
+}
+
+class VisibleOutputFailureProvider : public agent_runtime::Provider {
+ public:
+  AssistantMessage Stream(const ModelConfig&, const agent_runtime::Context&,
+                          const agent_runtime::StreamCallbacks& callbacks) override {
+    ++calls;
+    if (callbacks.on_text_delta) callbacks.on_text_delta("already visible");
+    return Error(503, "upstream error");
+  }
+
+  int calls = 0;
+};
+
+class VisibleOutputEmptyProvider : public agent_runtime::Provider {
+ public:
+  AssistantMessage Stream(const ModelConfig&, const agent_runtime::Context&,
+                          const agent_runtime::StreamCallbacks& callbacks) override {
+    ++calls;
+    if (callbacks.on_text_delta) callbacks.on_text_delta("visible despite empty final");
+    return EmptyReply();
+  }
+
+  int calls = 0;
+};
+
+class CancelDuringFailureProvider : public agent_runtime::Provider {
+ public:
+  explicit CancelDuringFailureProvider(std::atomic<bool>* cancel) : cancel_(cancel) {}
+
+  AssistantMessage Stream(const ModelConfig&, const agent_runtime::Context&,
+                          const agent_runtime::StreamCallbacks&) override {
+    ++calls;
+    cancel_->store(true);
+    return Error(503, "upstream error");
+  }
+
+  int calls = 0;
+
+ private:
+  std::atomic<bool>* cancel_;
+};
 
 TEST(TurnRunnerTest, ExecutesToolCallsAndReturnsTheFinalAnswer) {
   ScriptedProvider provider({
@@ -235,6 +283,88 @@ TEST(TurnRunnerTest, RetriesRetryableFailuresWithoutOutput) {
   EXPECT_EQ(provider.seen_message_counts.size(), 2u);
 }
 
+TEST(TurnRunnerTest, RetriesEmptyResponsesWithinTheSharedRetryBudget) {
+  ScriptedProvider provider({
+      EmptyReply(),
+      EmptyReply(),
+      Reply({TextBlock{"recovered"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  TurnOptions options = Options();
+  options.retry.max_retries = 2;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.retries, 2);
+  EXPECT_EQ(result.final_text, "recovered");
+  EXPECT_EQ(provider.seen_message_counts.size(), 3u);
+}
+
+TEST(TurnRunnerTest, EmptyResponseRetryLimitHandsTheFinalEmptyReplyOver) {
+  ScriptedProvider provider({EmptyReply(), EmptyReply(), EmptyReply()});
+  ToolRegistry tools;
+  TurnOptions options = Options();
+  options.retry.empty_retries = 1;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.retries, 1);
+  EXPECT_EQ(provider.seen_message_counts.size(), 2u);
+  ASSERT_EQ(context.messages.size(), 1u);
+  EXPECT_TRUE(agent_runtime::TextOf(std::get<AssistantMessage>(context.messages.front())).empty());
+}
+
+TEST(TurnRunnerTest, CountedAnthropicEmptyResponseIsNotRetried) {
+  AssistantMessage counted = EmptyReply("anthropic-messages");
+  counted.usage.input = 1;
+  ScriptedProvider provider({counted, Reply({TextBlock{"unused"}}, StopReason::kStop)});
+  ToolRegistry tools;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.retries, 0);
+  EXPECT_EQ(provider.seen_message_counts.size(), 1u);
+}
+
+TEST(TurnRunnerTest, DoesNotRetryAfterVisibleOutput) {
+  VisibleOutputFailureProvider provider;
+  ToolRegistry tools;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+
+  EXPECT_EQ(result.status, TurnStatus::kFailed);
+  EXPECT_EQ(result.retries, 0);
+  EXPECT_EQ(provider.calls, 1);
+}
+
+TEST(TurnRunnerTest, DoesNotRetryEmptyResponseAfterVisibleOutput) {
+  VisibleOutputEmptyProvider provider;
+  ToolRegistry tools;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(result.retries, 0);
+  EXPECT_EQ(provider.calls, 1);
+}
+
+TEST(TurnRunnerTest, DoesNotRetryWhenCancellationArrivesWithAFailure) {
+  std::atomic<bool> cancel{false};
+  CancelDuringFailureProvider provider(&cancel);
+  ToolRegistry tools;
+  TurnOptions options = Options();
+  options.cancel = &cancel;
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kCancelled);
+  EXPECT_EQ(result.retries, 0);
+  EXPECT_EQ(provider.calls, 1);
+}
+
 TEST(TurnRunnerTest, DoesNotRetryAuthFailures) {
   ScriptedProvider provider({Error(401, "bad key")});
   ToolRegistry tools;
@@ -309,11 +439,42 @@ TEST(RetryPolicyTest, DelayIsBoundedAndHonorsRetryAfter) {
   RetryPolicy policy;
   std::mt19937 random(7);
   for (int retry = 0; retry < 8; ++retry) {
-    const std::int64_t delay = RetryDelayMs(policy, retry, 0, random);
+    const std::int64_t delay = RetryDelayMs(policy, retry, std::nullopt, 600000, random);
     EXPECT_GE(delay, policy.base_delay_ms / 2);
     EXPECT_LE(delay, policy.max_delay_ms);
   }
-  EXPECT_EQ(RetryDelayMs(policy, 0, 45000, random), 45000);
+  EXPECT_EQ(RetryDelayMs(policy, 0, 45000, 60000, random), 45000);
+  EXPECT_EQ(RetryDelayMs(policy, 0, std::optional<std::int64_t>{0}, 60000, random), 0);
+  EXPECT_GE(RetryDelayMs(policy, 0, std::nullopt, 60000, random),
+            policy.base_delay_ms / 2);
+  EXPECT_EQ(RetryDelayMs(policy, 0, 300000, 600000, random), 120000);
+  EXPECT_EQ(RetryDelayMs(policy, 0, 300000, 30000, random), 30000);
+
+  policy.max_delay_ms = 5000;
+  policy.max_elapsed_ms = 20000;
+  EXPECT_EQ(RetryDelayMs(policy, 0, 45000, 60000, random), 10000);
+}
+
+TEST(RetryPolicyTest, ParsesRetryAfterMillisecondsSecondsAndHttpDates) {
+  constexpr std::int64_t k2025NewYearMs = 1735689600000;
+  EXPECT_EQ(agent_runtime::ParseRetryAfterMs({{"Retry-After-Ms", "250.1"}, {"retry-after", "30"}},
+                              k2025NewYearMs),
+            251);
+  EXPECT_EQ(agent_runtime::ParseRetryAfterMs({{"Retry-After", "2.25"}}, k2025NewYearMs), 2250);
+  EXPECT_EQ(agent_runtime::ParseRetryAfterMs({{"Retry-After", "Wed, 01 Jan 2025 00:00:05 GMT"}},
+                              k2025NewYearMs),
+            5000);
+  EXPECT_EQ(agent_runtime::ParseRetryAfterMs({{"Retry-After", "Tue, 31 Dec 2024 23:59:55 GMT"}},
+                              k2025NewYearMs),
+            0);
+  EXPECT_EQ(agent_runtime::ParseRetryAfterMs({{"retry-after-ms", "not-a-number"}, {"Retry-After", "3"}},
+                              k2025NewYearMs),
+            3000);
+  EXPECT_EQ(agent_runtime::ParseRetryAfterMs({{"Retry-After-Ms", "0"}}, k2025NewYearMs),
+            std::optional<std::int64_t>{0});
+  EXPECT_FALSE(agent_runtime::ParseRetryAfterMs({{"Retry-After", "invalid"}},
+                                                k2025NewYearMs)
+                   .has_value());
 }
 
 TEST(RetryPolicyTest, MapsFailuresToProtocolCodes) {

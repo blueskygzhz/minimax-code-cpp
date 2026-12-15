@@ -1,12 +1,10 @@
 #include "agent-runtime/provider.h"
 
 #include <cstddef>
-#include <cstdlib>
 
 #include "agent-runtime/anthropic_messages.h"
 #include "agent-runtime/openai_completions.h"
 #include "agent-runtime/sse.h"
-#include "shared/strings.h"
 
 namespace mcode::agent_runtime {
 namespace {
@@ -42,21 +40,6 @@ AssistantMessage ErrorMessage(Api api, const ModelConfig& model, const std::stri
   out.error_message = message;
   out.timestamp_ms = NowMillis();
   return out;
-}
-
-// Parses Retry-After in seconds (the form both providers send). An HTTP-date
-// is ignored: the retry policy then falls back to its own backoff.
-std::int64_t ParseRetryAfter(const std::vector<std::pair<std::string, std::string>>& headers) {
-  for (const auto& header : headers) {
-    if (shared::ToLower(header.first) != "retry-after") continue;
-    const std::string value = shared::Trim(header.second);
-    if (value.empty()) return 0;
-    char* end = nullptr;
-    const long long seconds = std::strtoll(value.c_str(), &end, 10);
-    if (end == nullptr || *end != '\0' || seconds <= 0) return 0;
-    return static_cast<std::int64_t>(seconds) * 1000;
-  }
-  return 0;
 }
 
 }  // namespace
@@ -110,7 +93,7 @@ AssistantMessage RunStream(HttpTransport& transport, const HttpRequest& request,
     AssistantMessage message =
         ErrorMessage(api, model, "HTTP " + std::to_string(status) + ": " + detail);
     message.http_status = status;
-    message.retry_after_ms = ParseRetryAfter(result.headers);
+    message.retry_after_ms = ParseRetryAfterMs(result.headers, NowMillis());
     return message;
   }
 

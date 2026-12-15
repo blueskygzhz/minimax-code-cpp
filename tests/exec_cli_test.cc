@@ -4,8 +4,10 @@
 #include <filesystem>
 #include <fstream>
 #include <ext/stdio_sync_filebuf.h>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -22,6 +24,26 @@
 namespace mcode::tui {
 namespace fs = std::filesystem;
 namespace {
+
+class ScopedEnvironmentVariable {
+ public:
+  explicit ScopedEnvironmentVariable(std::string name) : name_(std::move(name)) {
+    if (const char* value = std::getenv(name_.c_str()); value != nullptr) previous_ = value;
+  }
+  ~ScopedEnvironmentVariable() {
+    if (previous_) {
+      setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  void Set(const std::string& value) { setenv(name_.c_str(), value.c_str(), 1); }
+  void Unset() { unsetenv(name_.c_str()); }
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
+};
 
 class CliTest : public ::testing::Test {
  protected:
@@ -96,6 +118,68 @@ TEST_F(CliTest, RejectsInvalidFlags) {
   EXPECT_NE(error.message.find("only"), std::string::npos);
   EXPECT_FALSE(ParseExecArgs({"--unknown"}, raw, error));
   EXPECT_FALSE(ParseExecArgs({"--timeout"}, raw, error));
+}
+
+TEST_F(CliTest, ValidatesProfilesBeforeResolvingInvocation) {
+  const std::vector<std::string> valid_profiles = {"a", "A9", "a.b", "x_y-z", "COM10",
+                                                    std::string(64, 'z')};
+  for (const std::string& name : valid_profiles) {
+    RawExecOptions raw;
+    shared::Error error;
+    ASSERT_TRUE(ParseExecArgs({"--profile", name, "hello"}, raw, error))
+        << name << ": " << error.message;
+    EXPECT_EQ(raw.profile.value_or(""), name);
+  }
+
+  const std::vector<std::string> invalid_profiles = {
+      "",       "-x",      "a..b",      "name.",    "name ",    "a b",
+      "a/b",    "a\\b",   "CON",       "con.txt",  "COM1",     "lpt9.log",
+      std::string(65, 'a')};
+  for (const std::string& name : invalid_profiles) {
+    RawExecOptions raw;
+    shared::Error error;
+    EXPECT_FALSE(ParseExecArgs({"--profile", name}, raw, error)) << name;
+    EXPECT_EQ(error.code, "INVALID_PROFILE") << name;
+    EXPECT_NE(error.message.find("--profile"), std::string::npos) << name;
+  }
+
+  ScopedEnvironmentVariable env_profile("MINIMAX_PROFILE");
+  ScopedEnvironmentVariable data_dir("MINIMAX_DATA_DIR");
+  data_dir.Unset();
+  env_profile.Set("../outside");
+  RawExecOptions raw;
+  raw.prompt_words = {"hello"};
+  ResolvedInvocation invocation;
+  shared::Error error;
+  EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error));
+  EXPECT_EQ(error.code, "INVALID_PROFILE");
+  EXPECT_NE(error.message.find("MINIMAX_PROFILE"), std::string::npos);
+
+  // The explicit CLI profile has priority over a shadowed environment profile.
+  raw.profile = "explicit";
+  ASSERT_TRUE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error))
+      << error.message;
+  raw.profile = "bad/name";
+  EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error));
+  EXPECT_EQ(error.code, "INVALID_PROFILE");
+  EXPECT_NE(error.message.find("--profile"), std::string::npos);
+}
+
+TEST_F(CliTest, ProfileErrorsMapToInvocationAndConfigExitCodes) {
+  std::istringstream in;
+  std::ostringstream out;
+  std::ostringstream err;
+  EXPECT_EQ(RunExecCommand({"--profile", "../outside", "hello"}, in, out, err), kExitInvocation);
+  EXPECT_NE(err.str().find("invalid --profile"), std::string::npos);
+
+  ScopedEnvironmentVariable env_profile("MINIMAX_PROFILE");
+  ScopedEnvironmentVariable data_dir("MINIMAX_DATA_DIR");
+  data_dir.Unset();
+  env_profile.Set("../outside");
+  std::ostringstream config_out;
+  std::ostringstream config_err;
+  EXPECT_EQ(RunExecCommand({"hello"}, in, config_out, config_err), kExitConfig);
+  EXPECT_NE(config_err.str().find("invalid MINIMAX_PROFILE"), std::string::npos);
 }
 
 TEST_F(CliTest, ResolvesTheInvocationContract) {

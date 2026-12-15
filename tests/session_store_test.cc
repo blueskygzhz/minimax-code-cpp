@@ -1,5 +1,6 @@
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -7,6 +8,7 @@
 
 #include "config/data_dir.h"
 #include "local-runtime-v2/session_store.h"
+#include "shared/jsonl.h"
 #include "shared/uuid.h"
 
 namespace mcode::app {
@@ -90,6 +92,14 @@ TEST_F(SessionStoreTest, AppendsAndLoadsTheLedger) {
   std::string error;
   ASSERT_TRUE(store_->AppendLedger(metadata, messages, error)) << error;
 
+  nlohmann::json legacy_line;
+  {
+    std::ifstream in(store_->PathsFor(metadata).ledger);
+    ASSERT_TRUE(in);
+    in >> legacy_line;
+  }
+  EXPECT_FALSE(legacy_line["content"][0].contains("thinkingSignature"));
+
   std::vector<agent_runtime::Message> loaded = store_->LoadLedger(metadata, error);
   ASSERT_EQ(loaded.size(), 3u);
   EXPECT_EQ(std::get<agent_runtime::UserMessage>(loaded[0]).text, "question");
@@ -98,7 +108,242 @@ TEST_F(SessionStoreTest, AppendsAndLoadsTheLedger) {
   EXPECT_EQ(parsed_assistant.usage.input, 5);
   EXPECT_EQ(parsed_assistant.stop_reason, agent_runtime::StopReason::kToolUse);
   EXPECT_EQ(parsed_assistant.error_message.value_or(""), "partial");
+  const auto& legacy_thinking =
+      std::get<agent_runtime::ThinkingBlock>(parsed_assistant.content.front());
+  EXPECT_EQ(legacy_thinking.thinking, "hmm");
+  EXPECT_FALSE(legacy_thinking.thinking_signature);
+  EXPECT_FALSE(legacy_thinking.redacted);
   EXPECT_TRUE(std::get<agent_runtime::ToolResultMessage>(loaded[2]).is_error);
+}
+
+TEST_F(SessionStoreTest, ThinkingSignaturesAndRedactedPayloadRoundTripInLedgerAndArchive) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  agent_runtime::AssistantMessage assistant;
+  assistant.content.push_back(
+      agent_runtime::ThinkingBlock{"reason", std::optional<std::string>{"signature"}, false});
+  assistant.content.push_back(agent_runtime::ThinkingBlock{
+      "[Reasoning redacted]", std::optional<std::string>{"opaque-payload"}, true});
+  assistant.api = "anthropic-messages";
+  assistant.model = "claude-test";
+
+  std::string error;
+  ASSERT_TRUE(store_->AppendLedger(metadata, {assistant}, error)) << error;
+  const SessionPaths paths = store_->PathsFor(metadata);
+  nlohmann::json ledger_line;
+  {
+    std::ifstream in(paths.ledger);
+    ASSERT_TRUE(in);
+    in >> ledger_line;
+  }
+  ASSERT_EQ(ledger_line["content"].size(), 2u);
+  EXPECT_EQ(ledger_line["content"][0]["thinkingSignature"], "signature");
+  EXPECT_EQ(ledger_line["content"][1]["redacted"], true);
+  EXPECT_EQ(ledger_line["content"][1]["thinkingSignature"], "opaque-payload");
+
+  std::vector<agent_runtime::Message> loaded = store_->LoadLedger(metadata, error);
+  ASSERT_EQ(loaded.size(), 1u) << error;
+  const auto& parsed = std::get<agent_runtime::AssistantMessage>(loaded.front());
+  ASSERT_EQ(parsed.content.size(), 2u);
+  const auto& thinking = std::get<agent_runtime::ThinkingBlock>(parsed.content[0]);
+  ASSERT_TRUE(thinking.thinking_signature);
+  EXPECT_EQ(*thinking.thinking_signature, "signature");
+  EXPECT_FALSE(thinking.redacted);
+  const auto& redacted = std::get<agent_runtime::ThinkingBlock>(parsed.content[1]);
+  ASSERT_TRUE(redacted.redacted);
+  ASSERT_TRUE(redacted.thinking_signature);
+  EXPECT_EQ(*redacted.thinking_signature, "opaque-payload");
+
+  CompactionReplacement replacement;
+  replacement.replacement_id = "thinking-redacted";
+  replacement.pre_image = {assistant};
+  ASSERT_TRUE(store_->ReplaceLedger(
+      metadata, {agent_runtime::UserMessage{"after archive", 1001}}, {replacement}, error))
+      << error;
+  const fs::path archive_path = paths.dir / "compactions" / "thinking-redacted.json";
+  nlohmann::json archive;
+  {
+    std::ifstream in(archive_path);
+    ASSERT_TRUE(in);
+    in >> archive;
+  }
+  ASSERT_EQ(archive["records"][0]["content"].size(), 2u);
+  EXPECT_EQ(archive["records"][0]["content"][0]["thinkingSignature"], "signature");
+  EXPECT_EQ(archive["records"][0]["content"][1]["thinkingSignature"], "opaque-payload");
+  EXPECT_TRUE(store_->VerifyLineage(metadata, error)) << error;
+}
+
+TEST_F(SessionStoreTest, MalformedCanonicalLedgerLineFailsLoadAndLineageChecks) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  std::string error;
+  ASSERT_TRUE(store_->AppendLedger(metadata, {agent_runtime::UserMessage{"first", 1000}}, error))
+      << error;
+  const SessionPaths paths = store_->PathsFor(metadata);
+  {
+    std::ofstream out(paths.ledger, std::ios::app | std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+
+  EXPECT_TRUE(store_->LoadLedgerEntries(metadata, error).empty());
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+  EXPECT_NE(error.find("line 2"), std::string::npos) << error;
+
+  error.clear();
+  EXPECT_TRUE(store_->LoadLedger(metadata, error).empty());
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+  EXPECT_NE(error.find("line 2"), std::string::npos) << error;
+
+  error.clear();
+  EXPECT_FALSE(store_->VerifyLineage(metadata, error));
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+  EXPECT_NE(error.find("line 2"), std::string::npos) << error;
+}
+
+TEST_F(SessionStoreTest, CompactedLineageRejectsMalformedActiveLedger) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  CompactionReplacement replacement;
+  replacement.replacement_id = "compact-1";
+  replacement.pre_image = {agent_runtime::UserMessage{"before compaction", 1000}};
+  std::string error;
+  ASSERT_TRUE(store_->ReplaceLedger(metadata, {agent_runtime::UserMessage{"after compaction", 1001}},
+                                   {replacement}, error))
+      << error;
+  ASSERT_EQ(store_->ActiveGeneration(metadata), 1);
+
+  const SessionPaths paths = store_->PathsFor(metadata);
+  {
+    std::ofstream out(paths.ledger, std::ios::app | std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+
+  error.clear();
+  EXPECT_FALSE(store_->VerifyLineage(metadata, error));
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+  EXPECT_NE(error.find("line 2"), std::string::npos) << error;
+}
+
+TEST_F(SessionStoreTest, MalformedGenerationMarkerFailsInsteadOfBecomingGenerationZero) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  CompactionReplacement replacement;
+  replacement.replacement_id = "compact-marker";
+  replacement.pre_image = {agent_runtime::UserMessage{"before compaction", 1000}};
+  std::string error;
+  ASSERT_TRUE(store_->ReplaceLedger(metadata, {agent_runtime::UserMessage{"after compaction", 1001}},
+                                   {replacement}, error))
+      << error;
+
+  const fs::path marker = store_->PathsFor(metadata).dir / "compactions" / "generation.json";
+  {
+    std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+  error.clear();
+  EXPECT_FALSE(store_->VerifyLineage(metadata, error));
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+  EXPECT_THROW(store_->ActiveGeneration(metadata), std::runtime_error);
+
+  error.clear();
+  EXPECT_FALSE(store_->ReplaceLedger(metadata, {agent_runtime::UserMessage{"replacement", 1002}},
+                                     {replacement}, error));
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+}
+
+TEST_F(SessionStoreTest, InvalidGenerationMarkerFailsInsteadOfBecomingGenerationZero) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  CompactionReplacement replacement;
+  replacement.replacement_id = "compact-marker";
+  replacement.pre_image = {agent_runtime::UserMessage{"before compaction", 1000}};
+  std::string error;
+  ASSERT_TRUE(store_->ReplaceLedger(metadata, {agent_runtime::UserMessage{"after compaction", 1001}},
+                                   {replacement}, error))
+      << error;
+
+  const fs::path marker = store_->PathsFor(metadata).dir / "compactions" / "generation.json";
+  nlohmann::json value;
+  {
+    std::ifstream in(marker);
+    ASSERT_TRUE(in);
+    in >> value;
+  }
+  value["parentSnapshot"]["generation"] = 8;
+  {
+    std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out);
+    out << value.dump() << '\n';
+  }
+
+  error.clear();
+  EXPECT_FALSE(store_->VerifyLineage(metadata, error));
+  EXPECT_NE(error.find("invalid generation marker"), std::string::npos) << error;
+  EXPECT_THROW(store_->ActiveGeneration(metadata), std::runtime_error);
+}
+
+TEST_F(SessionStoreTest, MalformedArchiveJsonLineFailsLineageVerification) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  CompactionReplacement replacement;
+  replacement.replacement_id = "compact-archive";
+  replacement.pre_image = {agent_runtime::UserMessage{"before compaction", 1000}};
+  std::string error;
+  ASSERT_TRUE(store_->ReplaceLedger(metadata, {agent_runtime::UserMessage{"after compaction", 1001}},
+                                   {replacement}, error))
+      << error;
+
+  const fs::path archive = store_->PathsFor(metadata).dir / "compactions" / "compact-archive.json";
+  {
+    std::ofstream out(archive, std::ios::app | std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+  error.clear();
+  EXPECT_FALSE(store_->VerifyLineage(metadata, error));
+  EXPECT_NE(error.find("malformed JSON"), std::string::npos) << error;
+}
+
+TEST_F(SessionStoreTest, InvalidArchiveRecordFailsInsteadOfBeingSkipped) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  CompactionReplacement replacement;
+  replacement.replacement_id = "compact-archive";
+  replacement.pre_image = {agent_runtime::UserMessage{"before compaction", 1000}};
+  std::string error;
+  ASSERT_TRUE(store_->ReplaceLedger(metadata, {agent_runtime::UserMessage{"after compaction", 1001}},
+                                   {replacement}, error))
+      << error;
+
+  const fs::path archive_path =
+      store_->PathsFor(metadata).dir / "compactions" / "compact-archive.json";
+  nlohmann::json archive;
+  {
+    std::ifstream in(archive_path);
+    ASSERT_TRUE(in);
+    in >> archive;
+  }
+  archive["records"].push_back(nlohmann::json{{"role", "not-a-message"}});
+  {
+    std::ofstream out(archive_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out);
+    out << archive.dump() << '\n';
+  }
+
+  error.clear();
+  EXPECT_FALSE(store_->VerifyLineage(metadata, error));
+  EXPECT_NE(error.find("invalid canonical archive record"), std::string::npos) << error;
+}
+
+TEST_F(SessionStoreTest, InvalidCanonicalLedgerRecordFailsInsteadOfBeingSkipped) {
+  protocol::SessionMetadata metadata = MakeSession("/tmp/ws");
+  const SessionPaths paths = store_->PathsFor(metadata);
+  {
+    std::ofstream out(paths.ledger, std::ios::binary);
+    ASSERT_TRUE(out);
+    out << R"({"role":"not-a-message"})" << '\n';
+  }
+
+  std::string error;
+  EXPECT_TRUE(store_->LoadLedger(metadata, error).empty());
+  EXPECT_NE(error.find("invalid canonical ledger record"), std::string::npos) << error;
+  EXPECT_NE(error.find("line 1"), std::string::npos) << error;
 }
 
 TEST_F(SessionStoreTest, FindsTheLatestSessionInAWorkspace) {
@@ -138,6 +383,14 @@ TEST(SessionStoreDisplayTest, DisplayTranscriptAppends) {
   std::string first;
   std::getline(in, first);
   EXPECT_FALSE(first.empty());
+  {
+    std::ofstream out(session_paths.display, std::ios::app | std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "damaged auxiliary line\n";
+  }
+  std::string read_error;
+  EXPECT_EQ(shared::ReadJsonLines(session_paths.display, read_error).size(), 2u);
+  EXPECT_NE(read_error.find("skipped malformed JSON"), std::string::npos);
   std::error_code ec;
   fs::remove_all(paths.sessions, ec);
 }

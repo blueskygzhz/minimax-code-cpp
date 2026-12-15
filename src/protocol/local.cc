@@ -108,7 +108,6 @@ nlohmann::json SessionMetadataToJson(const SessionMetadata& metadata) {
       {"workspaceDir", metadata.workspace_dir},
       {"agentName", metadata.agent_name},
       {"title", metadata.title},
-      {"kind", static_cast<int>(metadata.kind)},
       {"type", static_cast<int>(metadata.type)},
       {"status", static_cast<int>(metadata.status)},
       {"activity", static_cast<int>(metadata.activity)},
@@ -119,6 +118,7 @@ nlohmann::json SessionMetadataToJson(const SessionMetadata& metadata) {
       {"createdAtMs", metadata.created_at_ms},
       {"updatedAtMs", metadata.updated_at_ms},
   };
+  if (metadata.has_session_kind) result["kind"] = static_cast<int>(metadata.kind);
   if (!metadata.parent_session_id.empty()) {
     result["parentSessionId"] = metadata.parent_session_id;
   }
@@ -140,6 +140,7 @@ bool SessionMetadataFromJson(const nlohmann::json& value, SessionMetadata& out,
   out.workspace_dir = value.value("workspaceDir", std::string());
   out.agent_name = value.value("agentName", std::string("MiniMax Code"));
   out.title = value.value("title", std::string());
+  out.has_session_kind = value.contains("kind");
   out.kind = static_cast<SessionKind>(value.value("kind", 1));
   out.type = static_cast<SessionTypeView>(value.value("type", 1));
   out.status = static_cast<SessionStatusView>(value.value("status", 1));

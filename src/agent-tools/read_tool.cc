@@ -70,9 +70,12 @@ class ReadTool : public agent_core::Tool {
       return {definition_.name, error, true};
     }
     fs::path path = ResolvePath(workspace_, path_text);
-    std::error_code ec;
-    if (fs::is_directory(path, ec)) {
+    const ReadFileKind kind = GetReadFileKind(path);
+    if (kind == ReadFileKind::kDirectory) {
       return {definition_.name, "Path is a directory: " + path_text, true};
+    }
+    if (kind == ReadFileKind::kOther) {
+      return {definition_.name, "Cannot read non-regular file: " + path_text, true};
     }
     std::optional<std::string> bytes = ReadFileBytes(path);
     if (!bytes) return {definition_.name, "File not found or unreadable: " + path_text, true};

@@ -19,6 +19,11 @@ bool AppendJsonLine(const std::filesystem::path& file, const nlohmann::json& val
 // `error` (first problem wins); the valid lines are still returned.
 std::vector<nlohmann::json> ReadJsonLines(const std::filesystem::path& file, std::string& error);
 
+// Reads a canonical JSONL file without skipping malformed or blank lines. Returns false and
+// clears `values` on the first malformed line or read failure. A missing file is an empty file.
+bool ReadJsonLinesStrict(const std::filesystem::path& file,
+                         std::vector<nlohmann::json>& values, std::string& error);
+
 // Writes a file atomically (temporary file + rename). Creates parent directories.
 bool WriteFileAtomic(const std::filesystem::path& file, const std::string& content,
                      std::string& error);

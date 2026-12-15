@@ -22,6 +22,12 @@ using agent_runtime::StopReason;
 using agent_runtime::TextBlock;
 using agent_runtime::ToolCallBlock;
 
+struct CapturedProviderContext {
+  std::string system_prompt;
+  std::vector<agent_runtime::ToolSpec> tools;
+  bool contains_system_reminder = false;
+};
+
 class ScriptedProvider : public agent_runtime::Provider {
  public:
   explicit ScriptedProvider(std::vector<AssistantMessage> script)
@@ -31,6 +37,18 @@ class ScriptedProvider : public agent_runtime::Provider {
                           const agent_runtime::StreamCallbacks& callbacks) override {
     counts.push_back(context.messages.size());
     if (external) external->push_back(context.messages.size());
+    if (provider_contexts) {
+      bool contains_system_reminder = false;
+      for (const agent_runtime::Message& message : context.messages) {
+        const auto* user = std::get_if<agent_runtime::UserMessage>(&message);
+        if (user != nullptr && user->text.find("<system-reminder>") != std::string::npos) {
+          contains_system_reminder = true;
+          break;
+        }
+      }
+      provider_contexts->push_back(
+          CapturedProviderContext{context.system_prompt, context.tools, contains_system_reminder});
+    }
     AssistantMessage message = script_.front();
     script_.pop_front();
     if (!message.error_message && callbacks.on_text_delta) {
@@ -41,6 +59,7 @@ class ScriptedProvider : public agent_runtime::Provider {
   }
   std::vector<std::size_t> counts;
   std::shared_ptr<std::vector<std::size_t>> external;
+  std::shared_ptr<std::vector<CapturedProviderContext>> provider_contexts;
 
  private:
   std::deque<AssistantMessage> script_;
@@ -128,6 +147,259 @@ TEST_F(TurnServiceTest, RunsATurnAndPersistsTheSession) {
   std::vector<agent_runtime::Message> ledger = store_->LoadLedger(loaded, error);
   ASSERT_EQ(ledger.size(), 2u);
   EXPECT_EQ(std::get<agent_runtime::UserMessage>(ledger[0]).text, "say hello");
+}
+
+TEST_F(TurnServiceTest, TurnAndSessionCommandFailWhenHistoryCannotBeLoaded) {
+  protocol::SessionMetadata metadata;
+  metadata.session_id = "history-error-session";
+  metadata.workspace_dir = workspace_.string();
+  metadata.created_at_ms = agent_runtime::NowMillis();
+  metadata.updated_at_ms = metadata.created_at_ms;
+  std::string error;
+  ASSERT_TRUE(store_->Create(metadata, error)) << error;
+  {
+    std::ofstream out(store_->PathsFor(metadata).ledger, std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+
+  TurnService service(config_, *store_);
+  int provider_creations = 0;
+  service.SetProviderFactory([&provider_creations](agent_runtime::Api) {
+    ++provider_creations;
+    return std::unique_ptr<agent_runtime::Provider>(
+        new ScriptedProvider(std::vector<AssistantMessage>{}));
+  });
+
+  TurnRequest turn = Request("should not run");
+  turn.session_id = metadata.session_id;
+  const RunOutcome turn_outcome = service.Run(turn, agent_core::TurnEvents{}, nullptr);
+  EXPECT_EQ(turn_outcome.status, protocol::ExecStatus::kFailed);
+  EXPECT_EQ(turn_outcome.error.code, "SESSION_READ");
+  EXPECT_NE(turn_outcome.error.message.find("malformed JSON"), std::string::npos);
+
+  TurnRequest command = Request("");
+  command.session_id = metadata.session_id;
+  command.prompt.clear();
+  command.segment_profile = true;
+  command.command = SessionCommand::kResetContext;
+  const RunOutcome command_outcome =
+      service.RunSessionCommand(command, agent_core::TurnEvents{}, nullptr);
+  EXPECT_EQ(command_outcome.status, protocol::ExecStatus::kFailed);
+  EXPECT_EQ(command_outcome.error.code, "SESSION_READ");
+  EXPECT_NE(command_outcome.error.message.find("malformed JSON"), std::string::npos);
+  EXPECT_EQ(provider_creations, 1);
+}
+
+TEST_F(TurnServiceTest, LightweightModeUsesDedicatedPromptAndNoToolsAtProviderBoundary) {
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+
+  TurnRequest request = Request("hello");
+  request.context_mode = protocol::ContextMode::kLightweight;
+  const RunOutcome outcome = service.Run(request, agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  EXPECT_EQ((*contexts)[0].system_prompt,
+            "You are MiniMax Code in lightweight mode, optimized for conversation and general "
+            "knowledge questions.\n"
+            "Answer directly and concisely. Follow explicit user language and formatting requests.\n\n"
+            "This mode exposes no tools and omits the full coding prompt, workspace and project "
+            "instructions, Skills catalog, memory blocks, MCP schemas, and full environment block "
+            "from provider context.\n"
+            "Do not claim to inspect or change local files. If a request needs coding or tools, "
+            "explain that the user must start a new standard session with `mcode --mode standard` "
+            "or `mcode exec --mode standard`; standard is also the default when `--mode` is "
+            "omitted.");
+  EXPECT_TRUE((*contexts)[0].tools.empty());
+  EXPECT_FALSE((*contexts)[0].contains_system_reminder);
+}
+
+TEST_F(TurnServiceTest, StandardCodingModeKeepsItsPreparedPromptAndTools) {
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+
+  const RunOutcome outcome = service.Run(Request("hello"), agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  EXPECT_NE((*contexts)[0].system_prompt.find("expert coding assistant"), std::string::npos);
+  EXPECT_NE((*contexts)[0].system_prompt.find("Workspace: " + workspace_.string()),
+            std::string::npos);
+  EXPECT_EQ((*contexts)[0].system_prompt.find("As you answer the user's questions"),
+            std::string::npos);
+  EXPECT_FALSE((*contexts)[0].tools.empty());
+}
+
+TEST_F(TurnServiceTest, GlobalAndProjectInstructionsFollowExplicitHierarchyAndPrecedence) {
+  const fs::path project_root = root_ / "project";
+  const fs::path intermediate = project_root / "packages";
+  workspace_ = intermediate / "app";
+  fs::create_directories(workspace_);
+  fs::create_directories(root_ / "data");
+  std::ofstream(root_ / "AGENTS.md") << "UNRELATED-PARENT-INSTRUCTIONS";
+  std::ofstream(root_ / "data" / "AGENTS.md") << "GLOBAL-INSTRUCTIONS";
+  std::ofstream(project_root / "AGENTS.md")
+      << "ROOT-INSTRUCTIONS\nShared rule: root";
+  std::ofstream(intermediate / "CLAUDE.md")
+      << "MIDDLE-CLAUDE-INSTRUCTIONS\nShared rule: middle";
+  std::ofstream(intermediate / "AGENTS.md") << "MIDDLE-AGENTS-MUST-NOT-WIN";
+  std::ofstream(workspace_ / "AGENTS.md")
+      << "WORKSPACE-INSTRUCTIONS\nShared rule: workspace";
+
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+  TurnRequest request = Request("hello");
+  request.project_root = project_root;
+  const RunOutcome outcome = service.Run(request, agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  const std::string& prompt = (*contexts)[0].system_prompt;
+  const std::size_t global = prompt.find("GLOBAL-INSTRUCTIONS");
+  const std::size_t precedence = prompt.find(
+      "Project instructions apply from the Project root down to the working directory");
+  const std::size_t root = prompt.find("ROOT-INSTRUCTIONS");
+  const std::size_t middle = prompt.find("MIDDLE-CLAUDE-INSTRUCTIONS");
+  const std::size_t workspace = prompt.find("WORKSPACE-INSTRUCTIONS");
+  EXPECT_NE(global, std::string::npos);
+  EXPECT_NE(precedence, std::string::npos);
+  EXPECT_NE(root, std::string::npos);
+  EXPECT_NE(middle, std::string::npos);
+  EXPECT_NE(workspace, std::string::npos);
+  EXPECT_LT(global, precedence);
+  EXPECT_LT(precedence, root);
+  EXPECT_LT(root, middle);
+  EXPECT_LT(middle, workspace);
+  EXPECT_EQ(prompt.find("MIDDLE-AGENTS-MUST-NOT-WIN"), std::string::npos);
+  EXPECT_EQ(prompt.find("UNRELATED-PARENT-INSTRUCTIONS"), std::string::npos);
+  EXPECT_NE(prompt.find("Shared rule: workspace"), std::string::npos);
+}
+
+TEST_F(TurnServiceTest, GlobalAndProjectInstructionsShareTheMarked32KiBBudget) {
+  const fs::path project_root = root_ / "project";
+  workspace_ = project_root / "workspace";
+  fs::create_directories(workspace_);
+  fs::create_directories(root_ / "data");
+  std::ofstream(root_ / "data" / "AGENTS.md")
+      << "GLOBAL-BEGIN\n" << std::string(12 * 1024, 'g') << "\nGLOBAL-END";
+  std::ofstream(project_root / "AGENTS.md")
+      << "ROOT-BEGIN\n" << std::string(12 * 1024, 'r') << "\nROOT-END";
+  std::ofstream(workspace_ / "AGENTS.md")
+      << "WORKSPACE-BEGIN\n" << std::string(12 * 1024, 'w') << "\nWORKSPACE-END";
+
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+  TurnRequest request = Request("hello");
+  request.project_root = project_root;
+  const RunOutcome outcome = service.Run(request, agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  const std::string& prompt = (*contexts)[0].system_prompt;
+  const std::size_t instructions = prompt.find("As you answer the user's questions");
+  ASSERT_NE(instructions, std::string::npos);
+  EXPECT_LE(prompt.size() - instructions, 32 * 1024);
+  EXPECT_NE(prompt.find("Instructions truncated to fit MiniMax Code's 32 KiB"),
+            std::string::npos);
+  EXPECT_NE(prompt.find("WORKSPACE-BEGIN"), std::string::npos);
+  EXPECT_NE(prompt.find("ROOT-BEGIN"), std::string::npos);
+  EXPECT_EQ(prompt.find("GLOBAL-END"), std::string::npos);
+  EXPECT_NE(prompt.find("Read the source AGENTS.md/CLAUDE.md files directly"),
+            std::string::npos);
+}
+
+TEST_F(TurnServiceTest, WorkPromptModeKeepsItsPreparedPromptAndTools) {
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+
+  TurnRequest request = Request("write a summary");
+  request.prompt_mode = protocol::PromptMode::kWork;
+  const RunOutcome outcome = service.Run(request, agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  EXPECT_NE((*contexts)[0].system_prompt.find("knowledge work: research, documents, analysis and planning"),
+            std::string::npos);
+  EXPECT_NE((*contexts)[0].system_prompt.find("Workspace: " + workspace_.string()),
+            std::string::npos);
+  EXPECT_FALSE((*contexts)[0].tools.empty());
+}
+
+TEST_F(TurnServiceTest, LightweightMetadataOnTaskOrChildSessionsKeepsStandardProviderContext) {
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+
+  for (int scenario = 0; scenario < 2; ++scenario) {
+    protocol::SessionMetadata session;
+    session.workspace_dir = workspace_.string();
+    session.context_mode = protocol::ContextMode::kLightweight;
+    if (scenario == 0) {
+      session.kind = protocol::SessionKind::kTask;
+    } else {
+      session.type = protocol::SessionTypeView::kBranch;
+      session.parent_session_id = "parent-session";
+    }
+    std::string error;
+    ASSERT_TRUE(store_->Create(session, error)) << error;
+
+    TurnRequest request = Request("hello");
+    request.session_id = session.session_id;
+    const RunOutcome outcome = service.Run(request, agent_core::TurnEvents{}, nullptr);
+    ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  }
+
+  protocol::SessionMetadata legacy_session;
+  legacy_session.workspace_dir = workspace_.string();
+  legacy_session.context_mode = protocol::ContextMode::kLightweight;
+  nlohmann::json legacy_metadata = protocol::SessionMetadataToJson(legacy_session);
+  legacy_metadata.erase("kind");
+  std::string error;
+  ASSERT_TRUE(protocol::SessionMetadataFromJson(legacy_metadata, legacy_session, error)) << error;
+  ASSERT_FALSE(legacy_session.has_session_kind);
+  ASSERT_TRUE(store_->Create(legacy_session, error)) << error;
+  TurnRequest legacy_request = Request("hello");
+  legacy_request.session_id = legacy_session.session_id;
+  const RunOutcome legacy_outcome =
+      service.Run(legacy_request, agent_core::TurnEvents{}, nullptr);
+  ASSERT_EQ(legacy_outcome.status, protocol::ExecStatus::kSucceeded) << legacy_outcome.error.message;
+
+  ASSERT_EQ(contexts->size(), 3u);
+  for (const CapturedProviderContext& context : *contexts) {
+    EXPECT_NE(context.system_prompt.find("expert coding assistant"), std::string::npos);
+    EXPECT_FALSE(context.tools.empty());
+  }
 }
 
 TEST_F(TurnServiceTest, ResumesASessionAndKeepsHistory) {

@@ -4,8 +4,10 @@
 // provider parsing can be tested with canned responses.
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +26,13 @@ struct HttpResult {
   std::string error;          // transport error description when !transport_ok
   std::vector<std::pair<std::string, std::string>> headers;
 };
+
+// Parses Retry-After-Ms or Retry-After (seconds / HTTP-date). Header names are
+// case-insensitive; retry-after-ms takes precedence. Invalid or missing values
+// return nullopt, while a valid zero delay returns 0.
+std::optional<std::int64_t> ParseRetryAfterMs(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    std::int64_t now_ms);
 
 using StatusHandler = std::function<void(int status)>;
 // Returns false to abort the response stream (the connection is closed).

@@ -24,8 +24,12 @@ struct RuntimePaths {
   std::filesystem::path diagnostics;
 };
 
+// Validates the profile segment used by ~/.minimax-<profile>.
+bool ValidateProfileName(const std::string& profile, std::string& error);
+
 // Resolves the profile data directory: MINIMAX_DATA_DIR wins, then
-// ~/.minimax[-<profile>]. Returns an empty path and sets `error` on failure.
+// ~/.minimax[-<profile>]. MINIMAX_PROFILE is used when `profile` is absent.
+// Returns an empty path and sets `error` on failure.
 std::filesystem::path ResolveDataDir(const std::optional<std::string>& profile,
                                      std::string& error);
 

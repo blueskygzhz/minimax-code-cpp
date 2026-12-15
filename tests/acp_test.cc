@@ -170,6 +170,17 @@ class AcpServerTest : public ::testing::Test {
   std::chrono::milliseconds reply_delay_{0};
 };
 
+TEST_F(AcpServerTest, ParseErrorRespondsWithNullIdAndNotificationGetsNoReply) {
+  const std::vector<nlohmann::json> messages =
+      Serve({"not-json", R"({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})"});
+
+  ASSERT_EQ(messages.size(), 1u) << nlohmann::json(messages).dump();
+  ASSERT_TRUE(messages[0].contains("id"));
+  EXPECT_TRUE(messages[0]["id"].is_null());
+  ASSERT_TRUE(messages[0].contains("error"));
+  EXPECT_EQ(messages[0]["error"]["code"], kParseError);
+}
+
 TEST_F(AcpServerTest, InitializeAdvertisesTheAgentInfoAndCapabilities) {
   const std::vector<nlohmann::json> messages =
       Serve({R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{"auth":{"terminal":true}}}})"});
@@ -218,6 +229,44 @@ TEST_F(AcpServerTest, SessionListReportsTheCreatedSession) {
   EXPECT_EQ(response["result"]["sessions"][0]["cwd"], cwd);
 }
 
+TEST_F(AcpServerTest, SessionCloseReportsResourceNotFoundAfterAttachmentIsClosed) {
+  const std::string cwd = (root_ / "workspace").string();
+  ServerOptions options;
+  options.version = "1.2.3";
+  Server server(config_, *store_, options);
+  auto run = [&server](const std::string& request) {
+    std::stringstream input(request + "\n");
+    std::stringstream output;
+    server.Serve(input, output, nullptr);
+    std::vector<nlohmann::json> messages;
+    std::string line;
+    while (std::getline(output, line)) {
+      nlohmann::json value = nlohmann::json::parse(line, nullptr, false);
+      if (!value.is_discarded()) messages.push_back(std::move(value));
+    }
+    return messages;
+  };
+
+  const nlohmann::json created = Response(
+      run(R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")" +
+          cwd + R"("}})"),
+      1);
+  ASSERT_TRUE(created.contains("result")) << created.dump();
+  const std::string session_id = created["result"]["sessionId"].get<std::string>();
+  const std::string close =
+      R"({"jsonrpc":"2.0","id":2,"method":"session/close","params":{"sessionId":")" +
+      session_id + R"("}})";
+  const nlohmann::json closed = Response(run(close), 2);
+  ASSERT_TRUE(closed.contains("result")) << closed.dump();
+
+  const std::string close_again =
+      R"({"jsonrpc":"2.0","id":3,"method":"session/close","params":{"sessionId":")" +
+      session_id + R"("}})";
+  const nlohmann::json missing = Response(run(close_again), 3);
+  ASSERT_TRUE(missing.contains("error")) << missing.dump();
+  EXPECT_EQ(missing["error"]["code"], kResourceNotFound);
+}
+
 TEST_F(AcpServerTest, SetModeOnlyAcceptsTheDefaultModeHeadless) {
   const std::string session_id = NewSession((root_ / "workspace").string());
   ASSERT_FALSE(session_id.empty());
@@ -251,7 +300,7 @@ TEST_F(AcpServerTest, UnknownMethodIsMethodNotFound) {
   EXPECT_EQ(response["error"]["code"], kMethodNotFound);
 }
 
-TEST_F(AcpServerTest, PromptWithoutAKeyReportsRefusal) {
+TEST_F(AcpServerTest, PromptRuntimeFailureRespondsWithInternalError) {
   const std::string cwd = (root_ / "workspace").string();
   const std::vector<nlohmann::json> messages = Serve(
       {R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")" + cwd + R"("}})"});
@@ -265,9 +314,12 @@ TEST_F(AcpServerTest, PromptWithoutAKeyReportsRefusal) {
        R"({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":")" +
        session_id + R"(","prompt":[{"type":"text","text":"hi"}]}})"});
   const nlohmann::json response = Response(replay, 2);
-  ASSERT_TRUE(response.contains("result")) << response.dump();
-  EXPECT_EQ(response["result"]["stopReason"], "refusal");
-  EXPECT_TRUE(response["result"]["_meta"]["minimax-code/turn"].contains("error"));
+  ASSERT_TRUE(response.contains("error")) << response.dump();
+  EXPECT_EQ(response["error"]["code"], kInternalError);
+  EXPECT_NE(response["error"]["message"].get<std::string>().find(
+                "MiniMax Code Runtime failed"),
+            std::string::npos);
+  EXPECT_FALSE(response.contains("result"));
 }
 
 TEST_F(AcpServerTest, InitializeAdvertisesTheExtensionSurface) {
@@ -486,6 +538,63 @@ TEST_F(AcpServerTest, ForkCopiesTheLedgerIntoABranch) {
       R"({"jsonrpc":"2.0","id":3,"method":"session/fork","params":{"sessionId":")" + session_id +
       R"(","additionalDirectories":["/tmp"]}})";
   EXPECT_EQ(Response(Serve({extra}), 3)["error"]["code"], kInvalidParams);
+}
+
+TEST_F(AcpServerTest, HistoryReadFailuresReturnRpcErrorsAcrossSessionEndpoints) {
+  const std::string cwd = (root_ / "workspace").string();
+  protocol::SessionMetadata source;
+  source.session_id = "history-error-root";
+  source.workspace_dir = cwd;
+  source.kind = protocol::SessionKind::kConversation;
+  source.created_at_ms = agent_runtime::NowMillis();
+  source.updated_at_ms = source.created_at_ms;
+  std::string error;
+  ASSERT_TRUE(store_->Create(source, error)) << error;
+  agent_runtime::AssistantMessage reply;
+  reply.content.push_back(agent_runtime::TextBlock{"settled reply"});
+  ASSERT_TRUE(store_->AppendLedger(
+      source, {agent_runtime::UserMessage{"question", 1}, reply}, error)) << error;
+  {
+    std::ofstream out(store_->PathsFor(source).ledger, std::ios::app | std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+
+  protocol::SessionMetadata child = source;
+  child.session_id = "history-error-child";
+  child.parent_session_id = source.session_id;
+  child.type = protocol::SessionTypeView::kBranch;
+  child.created_at_ms += 1;
+  child.updated_at_ms = child.created_at_ms;
+  ASSERT_TRUE(store_->Create(child, error)) << error;
+  ASSERT_TRUE(store_->AppendLedger(child, {agent_runtime::UserMessage{"child message", 2}}, error))
+      << error;
+  {
+    std::ofstream out(store_->PathsFor(child).ledger, std::ios::app | std::ios::binary);
+    ASSERT_TRUE(out);
+    out << "not JSON\n";
+  }
+
+  auto expect_history_error = [this](const std::string& request, int id) {
+    const nlohmann::json response = Response(Serve({request}), id);
+    ASSERT_TRUE(response.contains("error")) << response.dump();
+    EXPECT_EQ(response["error"]["code"], kInternalError) << response.dump();
+    EXPECT_NE(response["error"]["message"].get<std::string>().find("malformed JSON"),
+              std::string::npos)
+        << response.dump();
+  };
+  expect_history_error(
+      R"({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"history-error-root"}})",
+      1);
+  expect_history_error(
+      R"({"jsonrpc":"2.0","id":2,"method":"session/fork","params":{"sessionId":"history-error-root"}})",
+      2);
+  expect_history_error(
+      R"({"jsonrpc":"2.0","id":3,"method":"mcode/session/btw","params":{"sessionId":"history-error-root","question":"follow up"}})",
+      3);
+  expect_history_error(
+      R"({"jsonrpc":"2.0","id":4,"method":"mcode/session/delegation/transcript","params":{"sessionId":"history-error-root","targetSessionId":"history-error-child"}})",
+      4);
 }
 
 TEST_F(AcpServerTest, SideQuestionNeedsASettledReply) {

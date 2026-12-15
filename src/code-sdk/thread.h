@@ -7,6 +7,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,7 +23,7 @@ struct ThreadConfig {
   std::function<std::string()> resolve_bin;
   std::string data_dir;                   // MINIMAX_DATA_DIR
   std::string config_path;                // --config
-  std::map<std::string, std::string> env; // extra environment
+  Environment env;                        // unset inherits; a map replaces, including empty
   ThreadOptions options;
   std::string session_id;                 // empty creates a Session
 };
@@ -52,6 +53,7 @@ class Thread {
   ThreadConfig config_;
   std::string session_id_;
   std::vector<ThreadItem> items_;
+  std::shared_ptr<std::atomic<bool>> busy_ = std::make_shared<std::atomic<bool>>(false);
 };
 
 }  // namespace mcode::sdk

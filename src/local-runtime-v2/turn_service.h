@@ -49,6 +49,8 @@ struct TurnRequest {
   std::optional<std::string> system_prompt;
   std::string append_system_prompt;
   std::filesystem::path workspace;
+  // Optional, explicit project root for hierarchical AGENTS.md/CLAUDE.md loading.
+  std::optional<std::filesystem::path> project_root;
   // Called once the Run's ids and Session are known, before the first model
   // call, so a streaming host can emit its start events early.
   std::function<void(const protocol::RunIds&, bool resumed)> on_started;

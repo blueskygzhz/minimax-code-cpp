@@ -1,3 +1,5 @@
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -119,7 +121,88 @@ TEST(AnthropicMessagesStreamTest, RefusalIsAnError) {
   EXPECT_FALSE(message.error_message.value_or("").empty());
 }
 
-TEST(AnthropicMessagesStreamTest, RequestUsesApiKeyHeaderAndVersion) {
+TEST(AnthropicMessagesStreamTest, CapturesThinkingSignatureAndOpaqueRedactedThinking) {
+  AssistantMessage message = Feed({
+      {"message_start", "{\"type\":\"message_start\",\"message\":{}}"},
+      {"content_block_start",
+       "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}"},
+      {"content_block_delta",
+       "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"reason\"}}"},
+      {"content_block_delta",
+       "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-part\"}}"},
+      {"content_block_start",
+       "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque-payload\"}}"},
+      {"message_delta",
+       "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"}}"},
+      {"message_stop", "{\"type\":\"message_stop\"}"},
+  });
+  ASSERT_EQ(message.stop_reason, StopReason::kStop);
+  ASSERT_EQ(message.content.size(), 2u);
+  const auto& thinking = std::get<ThinkingBlock>(message.content[0]);
+  EXPECT_EQ(thinking.thinking, "reason");
+  ASSERT_TRUE(thinking.thinking_signature);
+  EXPECT_EQ(*thinking.thinking_signature, "sig-part");
+  EXPECT_FALSE(thinking.redacted);
+  const auto& redacted = std::get<ThinkingBlock>(message.content[1]);
+  EXPECT_TRUE(redacted.redacted);
+  ASSERT_TRUE(redacted.thinking_signature);
+  EXPECT_EQ(*redacted.thinking_signature, "opaque-payload");
+}
+
+TEST(AnthropicMessagesBodyTest, ReplaysThinkingSignaturesAndOpaqueRedactedThinking) {
+  Context context;
+  AssistantMessage assistant;
+  assistant.content.push_back(
+      ThinkingBlock{"reason", std::optional<std::string>{"signature"}, false});
+  assistant.content.push_back(
+      ThinkingBlock{"[Reasoning redacted]", std::optional<std::string>{"opaque"}, true});
+  assistant.content.push_back(ThinkingBlock{"legacy unsigned thinking"});
+  context.messages.push_back(assistant);
+
+  const json body = BuildAnthropicMessagesBody(TestModel(), context);
+  const json& content = body["messages"][0]["content"];
+  ASSERT_EQ(content.size(), 3u);
+  EXPECT_EQ(content[0], json({{"type", "thinking"}, {"thinking", "reason"},
+                              {"signature", "signature"}}));
+  EXPECT_EQ(content[1], json({{"type", "redacted_thinking"}, {"data", "opaque"}}));
+  EXPECT_EQ(content[2], json({{"type", "text"}, {"text", "legacy unsigned thinking"}}));
+}
+
+TEST(AnthropicMessagesBodyTest, RejectsRedactedThinkingWithoutOpaquePayload) {
+  Context context;
+  AssistantMessage assistant;
+  assistant.content.push_back(ThinkingBlock{"[Reasoning redacted]", std::nullopt, true});
+  context.messages.push_back(assistant);
+  EXPECT_THROW(BuildAnthropicMessagesBody(TestModel(), context), std::invalid_argument);
+}
+
+TEST(AnthropicMessagesStreamTest, MissingMessageStartOrStopReasonIsAnError) {
+  AssistantMessage no_start = Feed({
+      {"message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}"},
+      {"message_stop", "{\"type\":\"message_stop\"}"},
+  });
+  EXPECT_EQ(no_start.stop_reason, StopReason::kError);
+  EXPECT_NE(no_start.error_message.value_or("").find("message_start"), std::string::npos);
+
+  AssistantMessage no_reason = Feed({
+      {"message_start", "{\"type\":\"message_start\",\"message\":{}}"},
+      {"message_stop", "{\"type\":\"message_stop\"}"},
+  });
+  EXPECT_EQ(no_reason.stop_reason, StopReason::kError);
+  EXPECT_NE(no_reason.error_message.value_or("").find("stop_reason"), std::string::npos);
+}
+
+TEST(AnthropicMessagesStreamTest, SensitiveStopReasonIsAnError) {
+  AssistantMessage message = Feed({
+      {"message_start", "{\"type\":\"message_start\",\"message\":{}}"},
+      {"message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"sensitive\"}}"},
+      {"message_stop", "{\"type\":\"message_stop\"}"},
+  });
+  EXPECT_EQ(message.stop_reason, StopReason::kError);
+  EXPECT_NE(message.error_message.value_or("").find("sensitive"), std::string::npos);
+}
+
+TEST(AnthropicMessagesBodyTest, RequestUsesApiKeyHeaderAndVersion) {
   Context context;
   HttpRequest request = BuildAnthropicMessagesRequest(TestModel(), context);
   EXPECT_EQ(request.url, "https://api.minimax.io/anthropic/v1/messages");

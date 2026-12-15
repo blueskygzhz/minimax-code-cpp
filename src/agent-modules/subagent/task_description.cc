@@ -46,7 +46,44 @@ session and reports back here, so never describe it as a new session.
 ## Choosing a role
 Match the deliverable, not the tool access. A code review, audit, or acceptance
 verdict belongs to `verifier`, including one that changes no file; a change to
-the code belongs to `worker\)TASK_DESC"; }
+the code belongs to `worker`; evidence about existing code belongs to `explore`.
+These are defaults rather than a partition, so let a role stretch when it can do
+the work well. Tool access is a separate axis: `verifier` is as read-only as
+`explore` over the artifact it judges, so "read-only" never selects a role.
+
+Do not make project-file creation or edits an acceptance criterion for explore
+or verifier. Use worker for changes, or have the child return findings or content
+for the parent to persist.
+
+## Context and results
+- The child has no parent conversation history. Provide a self-contained prompt;
+  its Agent contract, scoped context, applicable project instructions and exposed
+  tools still apply. Never say "continue the work above".
+- The parent owns task interpretation, scope, decisions and final delivery.
+  Review the child's status, evidence and changes, then integrate the result.
+- If execution is incomplete, inspect the returned status, final text and error
+  details to identify the blocker before deciding how to continue.
+
+## Execution and continuation
+- When native task_output is available, tasks start in the background by default
+  and return a task_id. A started task is not a completed result. Completion
+  automatically resumes the owner; avoid routine polling.
+- To run several children at once, start them all in one response and omit
+  run_in_background, even when you need every result before continuing. Combine
+  the results after their completion notices arrive.
+- Set run_in_background=false only for a single child whose result you need
+  before doing anything else.
+- The Runtime enforces each parent Session's configured child-Agent concurrency
+  limit. Start the tasks the work needs without guessing the
+  limit or pre-splitting batches. A started result may report active_child_tasks and
+  child_task_limit as a point-in-time snapshot. If task returns
+  SUBAGENT_CONCURRENCY_LIMIT, wait for an existing task to finish before retrying.
+- Continue the child asynchronously with task_append using task_id; read
+  task_output with the returned task_id. To reach a Session you do not own, load
+  the session-dispatch Skill and use session_send with session_id: it delivers a
+  message to any reachable session and returns once it is admitted; a session
+  that answers sends its reply back to this conversation.
+  Start a new task for independent work needing fresh context.)TASK_DESC"; }
 
 const char* TaskAppendToolDescription() { return R"TASK_APPEND_DESC(Send follow-up work to a task you already started, addressed by its task_id.
 

@@ -103,7 +103,20 @@ Truncated TruncateTail(const std::string& text, std::size_t max_lines, std::size
   return result;
 }
 
+ReadFileKind GetReadFileKind(const fs::path& path) {
+  std::error_code ec;
+  const fs::file_status status = fs::status(path, ec);  // follows symlinks
+  if (ec || status.type() == fs::file_type::not_found ||
+      status.type() == fs::file_type::none) {
+    return ReadFileKind::kUnavailable;
+  }
+  if (fs::is_regular_file(status)) return ReadFileKind::kRegular;
+  if (fs::is_directory(status)) return ReadFileKind::kDirectory;
+  return ReadFileKind::kOther;
+}
+
 std::optional<std::string> ReadFileBytes(const fs::path& path) {
+  if (GetReadFileKind(path) != ReadFileKind::kRegular) return std::nullopt;
   std::ifstream in(path, std::ios::binary);
   if (!in) return std::nullopt;
   std::ostringstream buffer;

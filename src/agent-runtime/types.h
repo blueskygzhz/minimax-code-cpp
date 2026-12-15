@@ -21,6 +21,12 @@ struct TextBlock {
 
 struct ThinkingBlock {
   std::string thinking;
+  // Anthropic requires the opaque signature to replay a thinking block. Empty
+  // means the block predates signature capture or came from another provider.
+  std::optional<std::string> thinking_signature;
+  // Anthropic's redacted_thinking payload is stored in thinking_signature; the
+  // display text is only a placeholder and must never be sent as plain text.
+  bool redacted = false;
 };
 
 struct ToolCallBlock {
@@ -60,8 +66,9 @@ struct AssistantMessage {
   // HTTP status of the request that produced this message (0 when the
   // transport failed before a status line). Retry classification reads it.
   int http_status = 0;
-  // Provider-requested delay before retrying, from a Retry-After header.
-  std::int64_t retry_after_ms = 0;
+  // Provider-requested delay before retrying, from a Retry-After header. Empty
+  // means no valid header; zero is an explicit immediate retry.
+  std::optional<std::int64_t> retry_after_ms;
   std::int64_t timestamp_ms = 0;
 };
 

@@ -46,6 +46,38 @@ std::vector<nlohmann::json> ReadJsonLines(const fs::path& file, std::string& err
   return values;
 }
 
+bool ReadJsonLinesStrict(const fs::path& file, std::vector<nlohmann::json>& values,
+                         std::string& error) {
+  values.clear();
+  std::ifstream in(file, std::ios::binary);
+  if (!in) {
+    std::error_code ec;
+    if (!fs::exists(file, ec) && !ec) return true;
+    error = "cannot read " + file.string();
+    return false;
+  }
+
+  std::vector<nlohmann::json> parsed;
+  std::string line;
+  int line_number = 0;
+  while (std::getline(in, line)) {
+    ++line_number;
+    nlohmann::json value = nlohmann::json::parse(line, nullptr, false);
+    if (value.is_discarded()) {
+      error = "malformed JSON in " + file.string() + " on line " +
+              std::to_string(line_number);
+      return false;
+    }
+    parsed.push_back(std::move(value));
+  }
+  if (in.bad()) {
+    error = "failed to read " + file.string();
+    return false;
+  }
+  values = std::move(parsed);
+  return true;
+}
+
 bool WriteFileAtomic(const fs::path& file, const std::string& content, std::string& error) {
   std::error_code ec;
   if (file.has_parent_path()) fs::create_directories(file.parent_path(), ec);

@@ -3,11 +3,13 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "agent-tools/builtin_tools.h"
 #include "agent-tools/fs_util.h"
 #include "agent-tools/permission.h"
+#include "agent-modules/permission/rule_model.h"
 
 namespace mcode::agent_tools {
 namespace fs = std::filesystem;
@@ -59,6 +61,41 @@ TEST_F(ToolsTest, ReadReportsEmptyFileAndDirectories) {
             "<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>");
   EXPECT_TRUE(tool->Execute(json{{"path", "."}}).is_error);
   EXPECT_TRUE(tool->Execute(json{{"path", "missing.txt"}}).is_error);
+}
+
+TEST_F(ToolsTest, ReadFollowsSymlinksAndPreservesDirectoryError) {
+  Write("target.txt", "through link\n");
+  fs::create_directory(root_ / "directory");
+  fs::create_symlink(root_ / "target.txt", root_ / "file-link");
+  fs::create_symlink(root_ / "directory", root_ / "directory-link");
+
+  EXPECT_EQ(GetReadFileKind(root_ / "file-link"), ReadFileKind::kRegular);
+  EXPECT_EQ(GetReadFileKind(root_ / "directory-link"), ReadFileKind::kDirectory);
+  auto tool = MakeReadTool(root_);
+  agent_core::ToolResult linked_file = tool->Execute(json{{"path", "file-link"}});
+  EXPECT_FALSE(linked_file.is_error) << linked_file.text;
+  EXPECT_EQ(linked_file.text, "     1\xe2\x86\x92through link\n");
+  EXPECT_EQ(tool->Execute(json{{"path", "directory-link"}}).text,
+            "Path is a directory: directory-link");
+}
+
+TEST_F(ToolsTest, ReadRejectsSpecialFileTypesWithoutOpeningThem) {
+  const fs::path fifo = root_ / "pipe";
+  ASSERT_EQ(::mkfifo(fifo.c_str(), 0600), 0);
+  fs::create_symlink(fifo, root_ / "pipe-link");
+  fs::create_symlink("/dev/null", root_ / "null-link");
+
+  EXPECT_EQ(GetReadFileKind(fifo), ReadFileKind::kOther);
+  EXPECT_EQ(GetReadFileKind(root_ / "pipe-link"), ReadFileKind::kOther);
+  EXPECT_EQ(GetReadFileKind("/dev/null"), ReadFileKind::kOther);
+  EXPECT_EQ(GetReadFileKind(root_ / "null-link"), ReadFileKind::kOther);
+
+  // /dev/null cannot block, so this also safely verifies that the tool refuses
+  // devices rather than treating an empty read as an empty regular file.
+  auto tool = MakeReadTool(root_);
+  agent_core::ToolResult device = tool->Execute(json{{"path", "/dev/null"}});
+  EXPECT_TRUE(device.is_error);
+  EXPECT_NE(device.text.find("Cannot read non-regular file"), std::string::npos);
 }
 
 TEST_F(ToolsTest, ReadHonorsOffsetAndLimitWithContinuation) {
@@ -224,6 +261,81 @@ TEST_F(ToolsTest, PermissionGateAllowsWorkspaceAndDeniesEscapes) {
 
   PermissionGate full(protocol::PermissionMode::kFull, root_);
   EXPECT_TRUE(full.Authorize(write, json{{"path", "../outside.txt"}}, reason));
+}
+
+TEST_F(ToolsTest, PermissionGateChecksExternalPathsAndSymlinkTargets) {
+  const fs::path workspace = root_ / "workspace";
+  const fs::path outside = root_ / "outside";
+  fs::create_directories(workspace);
+  fs::create_directories(outside);
+  Write("outside/readable.txt", "ordinary external file\n");
+  Write("outside/.env", "SECRET=1\n");
+  Write("outside/write-target.txt", "original\n");
+  fs::create_symlink(outside / "readable.txt", workspace / "read-link.txt");
+  fs::create_symlink(outside / ".env", workspace / "secret-link");
+  fs::create_symlink(outside / "write-target.txt",
+                     workspace / "write-link.txt");
+
+  PermissionGate gate(protocol::PermissionMode::kSmart, workspace);
+  agent_core::ToolDefinition read{"read"};
+  agent_core::ToolDefinition write{"write"};
+  std::string reason;
+
+  // TS keeps ordinary reads through workspace symlinks usable, but checks the
+  // reached identity for secrets. Writes must keep every reached identity in a
+  // workspace/allowed root.
+  EXPECT_TRUE(gate.Authorize(read, json{{"path", "read-link.txt"}}, reason))
+      << reason;
+  EXPECT_FALSE(gate.Authorize(read, json{{"path", "secret-link"}}, reason));
+  EXPECT_EQ(gate.Check(write, json{{"path", "write-link.txt"}}).behavior,
+            permission::Behavior::kAsk);
+
+  const permission::Decision external =
+      gate.Check(read, json{{"path", (outside / "readable.txt").string()}});
+  EXPECT_EQ(external.behavior, permission::Behavior::kAsk);
+  EXPECT_EQ(external.reason_type, "pathValidation");
+}
+
+TEST_F(ToolsTest, ExplicitFilesystemRulesPrecedeExternalPathFallbackAndMode) {
+  const fs::path workspace = root_ / "workspace";
+  const fs::path outside_file = root_ / "outside.txt";
+  fs::create_directories(workspace);
+  Write("outside.txt", "ordinary external file\n");
+
+  const auto read_rule = [&](permission::Behavior behavior) {
+    permission::Rule rule;
+    rule.behavior = behavior;
+    rule.value =
+        permission::ParseRuleString("read(" + outside_file.string() + ")");
+    return rule;
+  };
+  permission::Context context;
+  context.mode = permission::Mode::kAuto;
+  context.working_directory = workspace;
+
+  permission::Engine allow_engine({read_rule(permission::Behavior::kAllow)},
+                                  context);
+  EXPECT_EQ(
+      allow_engine.Check("read", {{"path", outside_file.string()}}).behavior,
+      permission::Behavior::kAllow);
+
+  permission::Engine deny_engine({read_rule(permission::Behavior::kAllow),
+                                  read_rule(permission::Behavior::kDeny)},
+                                 context);
+  EXPECT_EQ(
+      deny_engine.Check("read", {{"path", outside_file.string()}}).behavior,
+      permission::Behavior::kDeny);
+
+  context.mode = permission::Mode::kBypassPermissions;
+  permission::Engine ask_engine({read_rule(permission::Behavior::kAsk)},
+                                context);
+  EXPECT_EQ(
+      ask_engine.Check("read", {{"path", outside_file.string()}}).behavior,
+      permission::Behavior::kAsk);
+  permission::Engine bypass_engine({}, context);
+  EXPECT_EQ(
+      bypass_engine.Check("read", {{"path", outside_file.string()}}).behavior,
+      permission::Behavior::kAllow);
 }
 
 TEST_F(ToolsTest, GlobsAndSensitivePaths) {

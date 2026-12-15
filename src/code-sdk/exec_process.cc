@@ -61,9 +61,9 @@ void WritePrompt(int fd, std::string text) {
 
 ProcessResult ExecStream(const std::string& bin, const std::vector<std::string>& args,
                          const std::string& stdin_text, const std::string& cwd,
-                         const std::map<std::string, std::string>& env,
-                         std::int64_t backstop_ms, const LineHandler& on_line,
-                         const std::atomic<bool>* abort) {
+                         const Environment& env, std::int64_t backstop_ms,
+                         const LineHandler& on_line, const std::atomic<bool>* abort,
+                         const EnvironmentMap& env_overrides) {
   int in_pipe[2] = {-1, -1};
   int out_pipe[2] = {-1, -1};
   int err_pipe[2] = {-1, -1};
@@ -98,7 +98,15 @@ ProcessResult ExecStream(const std::string& bin, const std::vector<std::string>&
     // Children do not inherit a SIGPIPE disposition the host may have set.
     signal(SIGPIPE, SIG_DFL);
     if (!cwd.empty() && chdir(cwd.c_str()) != 0) _exit(127);
-    for (const auto& [key, value] : env) setenv(key.c_str(), value.c_str(), 1);
+    if (env.has_value()) {
+      if (clearenv() != 0) _exit(127);
+      for (const auto& [key, value] : *env) {
+        if (setenv(key.c_str(), value.c_str(), 1) != 0) _exit(127);
+      }
+    }
+    for (const auto& [key, value] : env_overrides) {
+      if (setenv(key.c_str(), value.c_str(), 1) != 0) _exit(127);
+    }
     std::vector<char*> argv = BuildArgv(bin, args);
     execv(bin.c_str(), argv.data());
     _exit(127);

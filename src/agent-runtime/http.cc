@@ -1,13 +1,103 @@
 #include "agent-runtime/http.h"
 
+#include <algorithm>
+#include <cctype>
+#include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
+#include <limits>
 #include <optional>
 
 #include "httplib.h"
 
 namespace mcode::agent_runtime {
 namespace {
+
+std::string Trim(std::string value) {
+  const auto first = std::find_if_not(value.begin(), value.end(), [](unsigned char ch) {
+    return std::isspace(ch) != 0;
+  });
+  const auto last = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char ch) {
+                     return std::isspace(ch) != 0;
+                   }).base();
+  if (first >= last) return {};
+  return std::string(first, last);
+}
+
+std::string Lower(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char ch) {
+    return static_cast<char>(std::tolower(ch));
+  });
+  return value;
+}
+
+std::optional<long double> ParseNumber(const std::string& raw) {
+  const std::string value = Trim(raw);
+  if (value.empty()) return std::nullopt;
+  char* end = nullptr;
+  const long double number = std::strtold(value.c_str(), &end);
+  if (end == value.c_str() || end == nullptr || *end != '\0' || !std::isfinite(number)) {
+    return std::nullopt;
+  }
+  return number;
+}
+
+std::int64_t ToDelayMs(long double amount, long double multiplier) {
+  const long double milliseconds = amount * multiplier;
+  if (!std::isfinite(milliseconds) || milliseconds <= 0) return 0;
+  const long double rounded = std::ceil(milliseconds);
+  if (rounded >= static_cast<long double>(std::numeric_limits<std::int64_t>::max())) {
+    return std::numeric_limits<std::int64_t>::max();
+  }
+  return static_cast<std::int64_t>(rounded);
+}
+
+// Convert a civil date to days since 1970-01-01 without local-time or timezone
+// state. HTTP dates are UTC, and using a fixed epoch keeps this helper testable.
+std::int64_t DaysFromCivil(int year, unsigned month, unsigned day) {
+  year -= month <= 2;
+  const int era = (year >= 0 ? year : year - 399) / 400;
+  const unsigned year_of_era = static_cast<unsigned>(year - era * 400);
+  const unsigned shifted_month = month > 2 ? month - 3 : month + 9;
+  const unsigned day_of_year = (153 * shifted_month + 2) / 5 + day - 1;
+  const unsigned day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+  return static_cast<std::int64_t>(era) * 146097 + static_cast<std::int64_t>(day_of_era) - 719468;
+}
+
+bool ParseDateFormat(const std::string& value, const char* format, std::tm* parsed) {
+  *parsed = {};
+  char* end = strptime(value.c_str(), format, parsed);
+  if (end == nullptr) return false;
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end))) ++end;
+  return *end == '\0';
+}
+
+std::optional<std::int64_t> ParseHttpDateMs(const std::string& value) {
+  std::tm date{};
+  if (!ParseDateFormat(value, "%a, %d %b %Y %H:%M:%S GMT", &date) &&
+      !ParseDateFormat(value, "%A, %d-%b-%y %H:%M:%S GMT", &date) &&
+      !ParseDateFormat(value, "%a %b %e %H:%M:%S %Y", &date)) {
+    return std::nullopt;
+  }
+  if (date.tm_mon < 0 || date.tm_mon > 11 || date.tm_mday < 1 || date.tm_mday > 31 ||
+      date.tm_hour < 0 || date.tm_hour > 23 || date.tm_min < 0 || date.tm_min > 59 ||
+      date.tm_sec < 0 || date.tm_sec > 60) {
+    return std::nullopt;
+  }
+  const std::int64_t days = DaysFromCivil(date.tm_year + 1900,
+                                          static_cast<unsigned>(date.tm_mon + 1),
+                                          static_cast<unsigned>(date.tm_mday));
+  return (days * 24 + date.tm_hour) * 3600000 + date.tm_min * 60000 + date.tm_sec * 1000;
+}
+
+std::int64_t NonnegativeDifference(std::int64_t left, std::int64_t right) {
+  if (left <= right) return 0;
+  if (right < 0 && left > std::numeric_limits<std::int64_t>::max() + right) {
+    return std::numeric_limits<std::int64_t>::max();
+  }
+  return left - right;
+}
 
 struct ParsedUrl {
   bool https = false;
@@ -178,6 +268,31 @@ class HttplibTransport : public HttpTransport {
 };
 
 }  // namespace
+
+std::optional<std::int64_t> ParseRetryAfterMs(
+    const std::vector<std::pair<std::string, std::string>>& headers,
+    std::int64_t now_ms) {
+  const std::string* retry_after_ms = nullptr;
+  const std::string* retry_after = nullptr;
+  for (const auto& header : headers) {
+    const std::string name = Lower(header.first);
+    if (name == "retry-after-ms" && retry_after_ms == nullptr) retry_after_ms = &header.second;
+    if (name == "retry-after" && retry_after == nullptr) retry_after = &header.second;
+  }
+
+  if (retry_after_ms != nullptr) {
+    const auto milliseconds = ParseNumber(*retry_after_ms);
+    if (milliseconds) return ToDelayMs(*milliseconds, 1);
+  }
+  if (retry_after == nullptr) return std::nullopt;
+
+  const std::string value = Trim(*retry_after);
+  const auto seconds = ParseNumber(value);
+  if (seconds) return ToDelayMs(*seconds, 1000);
+  const auto date_ms = ParseHttpDateMs(value);
+  if (!date_ms) return std::nullopt;
+  return NonnegativeDifference(*date_ms, now_ms);
+}
 
 std::unique_ptr<HttpTransport> CreateHttplibTransport() {
   return std::make_unique<HttplibTransport>();

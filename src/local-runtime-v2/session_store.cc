@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <limits>
+#include <stdexcept>
 #include <system_error>
 
 #include <openssl/sha.h>
@@ -16,6 +18,8 @@ namespace fs = std::filesystem;
 namespace {
 
 using json = nlohmann::json;
+
+bool JsonInt64(const json& value, std::int64_t& out);
 
 json UsageToJson(const agent_runtime::Usage& usage) {
   return {{"input", usage.input},
@@ -43,25 +47,52 @@ json ContentToJson(const agent_runtime::ContentBlock& block) {
     return {{"type", "text"}, {"text", text->text}};
   }
   if (const auto* thinking = std::get_if<agent_runtime::ThinkingBlock>(&block)) {
-    return {{"type", "thinking"}, {"thinking", thinking->thinking}};
+    if (thinking->redacted && !thinking->thinking_signature) {
+      throw std::invalid_argument("redacted thinking block is missing opaque data");
+    }
+    json out = {{"type", "thinking"}, {"thinking", thinking->thinking}};
+    if (thinking->thinking_signature) out["thinkingSignature"] = *thinking->thinking_signature;
+    if (thinking->redacted) out["redacted"] = true;
+    return out;
   }
   const auto& call = std::get<agent_runtime::ToolCallBlock>(block);
   return {{"type", "toolCall"}, {"id", call.id}, {"name", call.name}, {"arguments", call.arguments}};
 }
 
 std::optional<agent_runtime::ContentBlock> ContentFromJson(const json& value) {
-  const std::string type = value.value("type", std::string());
-  if (type == "text") return agent_runtime::TextBlock{value.value("text", std::string())};
+  if (!value.is_object() || !value.contains("type") || !value["type"].is_string()) {
+    return std::nullopt;
+  }
+  const std::string type = value["type"].get<std::string>();
+  if (type == "text") {
+    if (!value.contains("text") || !value["text"].is_string()) return std::nullopt;
+    return agent_runtime::TextBlock{value["text"].get<std::string>()};
+  }
   if (type == "thinking") {
-    return agent_runtime::ThinkingBlock{value.value("thinking", std::string())};
+    if (!value.contains("thinking") || !value["thinking"].is_string() ||
+        (value.contains("thinkingSignature") && !value["thinkingSignature"].is_string()) ||
+        (value.contains("redacted") && !value["redacted"].is_boolean())) {
+      return std::nullopt;
+    }
+    agent_runtime::ThinkingBlock thinking;
+    thinking.thinking = value["thinking"].get<std::string>();
+    if (value.contains("thinkingSignature")) {
+      thinking.thinking_signature = value["thinkingSignature"].get<std::string>();
+    }
+    thinking.redacted = value.value("redacted", false);
+    if (thinking.redacted && !thinking.thinking_signature) return std::nullopt;
+    return thinking;
   }
   if (type == "toolCall") {
-    agent_runtime::ToolCallBlock call;
-    call.id = value.value("id", std::string());
-    call.name = value.value("name", std::string());
-    if (value.contains("arguments") && value["arguments"].is_object()) {
-      call.arguments = value["arguments"];
+    if (!value.contains("id") || !value["id"].is_string() || !value.contains("name") ||
+        !value["name"].is_string() || !value.contains("arguments") ||
+        !value["arguments"].is_object()) {
+      return std::nullopt;
     }
+    agent_runtime::ToolCallBlock call;
+    call.id = value["id"].get<std::string>();
+    call.name = value["name"].get<std::string>();
+    call.arguments = value["arguments"];
     return call;
   }
   return std::nullopt;
@@ -94,40 +125,58 @@ json MessageToJson(const agent_runtime::Message& message) {
 }
 
 std::optional<agent_runtime::Message> MessageFromJson(const json& value) {
-  if (!value.is_object()) return std::nullopt;
-  const std::string role = value.value("role", std::string());
+  if (!value.is_object() || !value.contains("role") || !value["role"].is_string()) {
+    return std::nullopt;
+  }
+  const std::string role = value["role"].get<std::string>();
   if (role == "user") {
-    agent_runtime::UserMessage user;
-    user.text = value.value("text", std::string());
-    user.timestamp_ms = value.value("timestamp", std::int64_t{0});
-    return user;
+    std::int64_t timestamp = 0;
+    if (!value.contains("text") || !value["text"].is_string() ||
+        !value.contains("timestamp") || !JsonInt64(value["timestamp"], timestamp)) {
+      return std::nullopt;
+    }
+    return agent_runtime::UserMessage{value["text"].get<std::string>(), timestamp};
   }
   if (role == "assistant") {
-    agent_runtime::AssistantMessage assistant;
-    if (value.contains("content") && value["content"].is_array()) {
-      for (const json& item : value["content"]) {
-        if (auto block = ContentFromJson(item)) assistant.content.push_back(*block);
-      }
+    std::int64_t timestamp = 0;
+    if (!value.contains("content") || !value["content"].is_array() || !value.contains("api") ||
+        !value["api"].is_string() || !value.contains("model") || !value["model"].is_string() ||
+        !value.contains("usage") || !value["usage"].is_object() ||
+        !value.contains("stopReason") || !value["stopReason"].is_string() ||
+        !value.contains("timestamp") || !JsonInt64(value["timestamp"], timestamp) ||
+        (value.contains("errorMessage") && !value["errorMessage"].is_string())) {
+      return std::nullopt;
     }
-    assistant.api = value.value("api", std::string());
-    assistant.model = value.value("model", std::string());
-    assistant.usage = UsageFromJson(value.value("usage", json::object()));
+    agent_runtime::AssistantMessage assistant;
+    for (const json& item : value["content"]) {
+      std::optional<agent_runtime::ContentBlock> block = ContentFromJson(item);
+      if (!block) return std::nullopt;
+      assistant.content.push_back(std::move(*block));
+    }
+    assistant.api = value["api"].get<std::string>();
+    assistant.model = value["model"].get<std::string>();
+    assistant.usage = UsageFromJson(value["usage"]);
     assistant.stop_reason =
-        agent_runtime::StopReasonFromString(value.value("stopReason", std::string("stop")));
-    if (value.contains("errorMessage") && value["errorMessage"].is_string()) {
+        agent_runtime::StopReasonFromString(value["stopReason"].get<std::string>());
+    if (value.contains("errorMessage")) {
       assistant.error_message = value["errorMessage"].get<std::string>();
     }
-    assistant.timestamp_ms = value.value("timestamp", std::int64_t{0});
+    assistant.timestamp_ms = timestamp;
     return assistant;
   }
   if (role == "toolResult") {
-    agent_runtime::ToolResultMessage result;
-    result.tool_call_id = value.value("toolCallId", std::string());
-    result.tool_name = value.value("toolName", std::string());
-    result.text = value.value("text", std::string());
-    result.is_error = value.value("isError", false);
-    result.timestamp_ms = value.value("timestamp", std::int64_t{0});
-    return result;
+    std::int64_t timestamp = 0;
+    if (!value.contains("toolCallId") || !value["toolCallId"].is_string() ||
+        !value.contains("toolName") || !value["toolName"].is_string() ||
+        !value.contains("text") || !value["text"].is_string() || !value.contains("isError") ||
+        !value["isError"].is_boolean() || !value.contains("timestamp") ||
+        !JsonInt64(value["timestamp"], timestamp)) {
+      return std::nullopt;
+    }
+    return agent_runtime::ToolResultMessage{value["toolCallId"].get<std::string>(),
+                                            value["toolName"].get<std::string>(),
+                                            value["text"].get<std::string>(),
+                                            value["isError"].get<bool>(), timestamp};
   }
   return std::nullopt;
 }
@@ -351,32 +400,191 @@ json MarkerToJson(const HistoryGenerationMarker& marker) {
                 {"revision", marker.parent_revision}}}};
 }
 
-std::optional<HistoryGenerationMarker> MarkerFromJson(const json& value) {
-  if (!value.is_object() || !value.contains("parentSnapshot")) return std::nullopt;
-  const json& parent = value["parentSnapshot"];
-  HistoryGenerationMarker marker;
-  marker.generation = value.value("generation", std::int64_t{0});
-  marker.produced_by = value.value("producedBy", std::string("llm_checkpoint"));
-  marker.parent_generation = parent.value("generation", std::int64_t{0});
-  marker.parent_compaction_id = parent.value("compactionId", std::string());
-  marker.parent_revision = parent.value("revision", std::string());
-  return marker;
+bool IsRevision(const std::string& value) {
+  constexpr char kPrefix[] = "sha256:";
+  if (value.size() != sizeof(kPrefix) - 1 + 64 ||
+      value.compare(0, sizeof(kPrefix) - 1, kPrefix) != 0) {
+    return false;
+  }
+  return std::all_of(value.begin() + sizeof(kPrefix) - 1, value.end(), [](char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+  });
 }
 
-// The marker file of the active history; generation 0 has none.
-std::optional<HistoryGenerationMarker> ReadMarker(const fs::path& archive_dir) {
-  std::error_code ec;
+bool IsSafeCompactionId(const std::string& value) {
+  if (value.empty() || value.size() > 120 ||
+      !std::isalnum(static_cast<unsigned char>(value.front()))) {
+    return false;
+  }
+  return std::all_of(value.begin(), value.end(), [](char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '.' || c == '_' || c == '-';
+  });
+}
+
+bool JsonInt64(const json& value, std::int64_t& out) {
+  if (!value.is_number_integer()) return false;
+  try {
+    out = value.get<std::int64_t>();
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool MarkerFromJson(const json& value, HistoryGenerationMarker& marker, std::string& error) {
+  if (!value.is_object() || !value.contains("schemaVersion") ||
+      !value["schemaVersion"].is_number_integer() || value["schemaVersion"] != 1 ||
+      !value.contains("generation") || !value.contains("producedBy") ||
+      !value.contains("parentSnapshot") || !value["parentSnapshot"].is_object()) {
+    error = "invalid generation marker";
+    return false;
+  }
+  const json& parent = value["parentSnapshot"];
+  std::int64_t generation = 0;
+  std::int64_t parent_generation = 0;
+  if (!JsonInt64(value["generation"], generation) || generation < 1 ||
+      !parent.contains("generation") || !JsonInt64(parent["generation"], parent_generation) ||
+      parent_generation < 0 || parent_generation != generation - 1 ||
+      !value["producedBy"].is_string() || value["producedBy"].get<std::string>().empty() ||
+      !parent.contains("compactionId") || !parent["compactionId"].is_string() ||
+      !IsSafeCompactionId(parent["compactionId"].get<std::string>()) ||
+      !parent.contains("revision") || !parent["revision"].is_string() ||
+      !IsRevision(parent["revision"].get<std::string>())) {
+    error = "invalid generation marker";
+    return false;
+  }
+  marker.generation = generation;
+  marker.produced_by = value["producedBy"].get<std::string>();
+  marker.parent_generation = parent_generation;
+  marker.parent_compaction_id = parent["compactionId"].get<std::string>();
+  marker.parent_revision = parent["revision"].get<std::string>();
+  return true;
+}
+
+// The marker file of the active history; generation 0 has none. An existing
+// but malformed marker is corruption, not an absent marker.
+bool ReadMarker(const fs::path& archive_dir, std::optional<HistoryGenerationMarker>& marker,
+                std::string& error) {
+  marker.reset();
   const fs::path file = archive_dir / "generation.json";
-  if (!fs::exists(file, ec)) return std::nullopt;
-  std::string error;
-  const std::vector<json> values = shared::ReadJsonLines(file, error);
-  if (values.empty()) return std::nullopt;
-  return MarkerFromJson(values.front());
+  std::error_code ec;
+  const bool exists = fs::exists(file, ec);
+  if (ec) {
+    error = "cannot inspect generation marker " + file.string() + ": " + ec.message();
+    return false;
+  }
+  if (!exists) return true;
+  std::vector<json> values;
+  if (!shared::ReadJsonLinesStrict(file, values, error)) return false;
+  if (values.size() != 1) {
+    error = "invalid generation marker in " + file.string() + ": expected one JSON record";
+    return false;
+  }
+  HistoryGenerationMarker parsed;
+  if (!MarkerFromJson(values.front(), parsed, error)) {
+    error += " in " + file.string();
+    return false;
+  }
+  marker = std::move(parsed);
+  return true;
 }
 
 std::int64_t ReadGeneration(const fs::path& archive_dir) {
-  const std::optional<HistoryGenerationMarker> marker = ReadMarker(archive_dir);
+  std::optional<HistoryGenerationMarker> marker;
+  std::string error;
+  if (!ReadMarker(archive_dir, marker, error)) throw std::runtime_error(error);
   return marker ? marker->generation : 0;
+}
+
+bool ReadLedgerEntries(const fs::path& ledger_path, std::vector<LedgerEntry>& out,
+                       std::string& error) {
+  std::vector<json> values;
+  if (!shared::ReadJsonLinesStrict(ledger_path, values, error)) return false;
+
+  std::vector<LedgerEntry> entries;
+  for (std::size_t index = 0; index < values.size(); ++index) {
+    try {
+      std::optional<agent_runtime::Message> message = MessageFromJson(values[index]);
+      if (!message) {
+        error = "invalid canonical ledger record in " + ledger_path.string() + " on line " +
+                std::to_string(index + 1);
+        return false;
+      }
+      LedgerEntry entry;
+      // A line written before ids existed is addressed by its position, which is
+      // stable for a given ledger file.
+      const std::string id = values[index].value("id", std::string());
+      entry.id = id.empty() ? "m" + std::to_string(entries.size()) : id;
+      entry.message = std::move(*message);
+      entries.push_back(std::move(entry));
+    } catch (const std::exception&) {
+      error = "invalid canonical ledger record in " + ledger_path.string() + " on line " +
+              std::to_string(index + 1);
+      return false;
+    }
+  }
+  out = std::move(entries);
+  return true;
+}
+
+bool ReadArchive(const fs::path& archive_path, json& archive,
+                 std::vector<agent_runtime::Message>& records, std::string& error) {
+  std::vector<json> values;
+  if (!shared::ReadJsonLinesStrict(archive_path, values, error)) return false;
+  if (values.size() != 1 || !values.front().is_object()) {
+    error = "invalid compaction archive in " + archive_path.string() +
+            ": expected one JSON object";
+    return false;
+  }
+  archive = std::move(values.front());
+  std::int64_t generation = 0;
+  std::int64_t successor_generation = 0;
+  if (!archive.contains("schemaVersion") || !archive["schemaVersion"].is_number_integer() ||
+      archive["schemaVersion"] != 1 || !archive.contains("generation") ||
+      !JsonInt64(archive["generation"], generation) || generation < 0 ||
+      !archive.contains("compactionId") || !archive["compactionId"].is_string() ||
+      !IsSafeCompactionId(archive["compactionId"].get<std::string>()) ||
+      !archive.contains("revision") || !archive["revision"].is_string() ||
+      !IsRevision(archive["revision"].get<std::string>()) ||
+      !archive.contains("successorGeneration") ||
+      !JsonInt64(archive["successorGeneration"], successor_generation) ||
+      successor_generation <= generation || successor_generation - generation != 1 ||
+      !archive.contains("successorRevision") ||
+      !archive["successorRevision"].is_string() ||
+      !IsRevision(archive["successorRevision"].get<std::string>()) ||
+      !archive.contains("records") || !archive["records"].is_array() ||
+      !archive.contains("replacement") || !archive["replacement"].is_object()) {
+    error = "invalid compaction archive record in " + archive_path.string();
+    return false;
+  }
+  if (archive.contains("historyArtifact")) {
+    HistoryGenerationMarker marker;
+    if (!MarkerFromJson(archive["historyArtifact"], marker, error) ||
+        marker.generation != generation) {
+      error = "invalid generation marker in archive " + archive_path.string();
+      return false;
+    }
+  }
+
+  std::vector<agent_runtime::Message> parsed_records;
+  parsed_records.reserve(archive["records"].size());
+  for (std::size_t index = 0; index < archive["records"].size(); ++index) {
+    try {
+      std::optional<agent_runtime::Message> message = MessageFromJson(archive["records"][index]);
+      if (!message) {
+        error = "invalid canonical archive record in " + archive_path.string() +
+                " at records[" + std::to_string(index) + "]";
+        return false;
+      }
+      parsed_records.push_back(std::move(*message));
+    } catch (const std::exception&) {
+      error = "invalid canonical archive record in " + archive_path.string() +
+              " at records[" + std::to_string(index) + "]";
+      return false;
+    }
+  }
+  records = std::move(parsed_records);
+  return true;
 }
 
 }  // namespace
@@ -401,8 +609,15 @@ bool SessionStore::ReplaceLedger(const protocol::SessionMetadata& metadata,
   // The pre-images, archived before the active switch (planCompaction): archive i
   // holds the history of generation `base + i`, its successor is the next pre-image,
   // and the last successor is the ledger the replacement leaves behind.
-  std::optional<HistoryGenerationMarker> marker = ReadMarker(archive_dir);
+  std::optional<HistoryGenerationMarker> marker;
+  if (!ReadMarker(archive_dir, marker, error)) return false;
   const std::int64_t base = marker ? marker->generation : 0;
+  const std::uint64_t remaining_generations =
+      static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() - base);
+  if (replacements.size() > remaining_generations) {
+    error = "history generation exceeds the supported range";
+    return false;
+  }
   std::vector<std::string> ids;
   std::vector<std::string> revisions;
   for (const CompactionReplacement& replacement : replacements) {
@@ -468,19 +683,28 @@ std::int64_t SessionStore::ActiveGeneration(const protocol::SessionMetadata& met
 
 std::optional<HistoryGenerationMarker> SessionStore::ActiveMarker(
     const protocol::SessionMetadata& metadata) const {
-  return ReadMarker(PathsFor(metadata).dir / "compactions");
+  std::optional<HistoryGenerationMarker> marker;
+  std::string error;
+  if (!ReadMarker(PathsFor(metadata).dir / "compactions", marker, error)) {
+    throw std::runtime_error(error);
+  }
+  return marker;
 }
 
 bool SessionStore::VerifyLineage(const protocol::SessionMetadata& metadata,
                                  std::string& error) const {
   const SessionPaths paths = PathsFor(metadata);
-  const fs::path archive_dir = paths.dir / "compactions";
-  std::optional<HistoryGenerationMarker> marker = ReadMarker(archive_dir);
-  if (!marker) return true;
+  std::vector<LedgerEntry> ledger_entries;
+  if (!ReadLedgerEntries(paths.ledger, ledger_entries, error)) return false;
+
   std::vector<agent_runtime::Message> ledger;
-  for (const json& value : shared::ReadJsonLines(paths.ledger, error)) {
-    if (auto message = MessageFromJson(value)) ledger.push_back(std::move(*message));
-  }
+  ledger.reserve(ledger_entries.size());
+  for (LedgerEntry& entry : ledger_entries) ledger.push_back(std::move(entry.message));
+
+  const fs::path archive_dir = paths.dir / "compactions";
+  std::optional<HistoryGenerationMarker> marker;
+  if (!ReadMarker(archive_dir, marker, error)) return false;
+  if (!marker) return true;
   std::string successor_revision = SemanticRevision(WithoutReminders(ledger));
   std::int64_t expected_generation = marker->generation;
   while (marker) {
@@ -490,28 +714,20 @@ bool SessionStore::VerifyLineage(const protocol::SessionMetadata& metadata,
       return false;
     }
     const fs::path file = archive_dir / (current.parent_compaction_id + ".json");
-    std::string read_error;
-    std::vector<json> values = shared::ReadJsonLines(file, read_error);
-    if (values.empty() || !read_error.empty()) {
-      error = "archive " + current.parent_compaction_id + " is missing or unreadable";
-      return false;
-    }
-    const json& archive = values.front();
-    if (archive.value("generation", std::int64_t{-1}) != current.parent_generation ||
-        archive.value("compactionId", std::string()) != current.parent_compaction_id) {
+    json archive;
+    std::vector<agent_runtime::Message> records;
+    if (!ReadArchive(file, archive, records, error)) return false;
+    if (archive["generation"].get<std::int64_t>() != current.parent_generation ||
+        archive["compactionId"].get<std::string>() != current.parent_compaction_id) {
       error = "archive " + current.parent_compaction_id + " does not match its parent pointer";
       return false;
     }
-    std::vector<agent_runtime::Message> records;
-    for (const json& record : archive.value("records", json::array())) {
-      if (auto message = MessageFromJson(record)) records.push_back(std::move(*message));
-    }
     const std::string revision = SemanticRevision(records);
-    if (revision != current.parent_revision || archive.value("revision", std::string()) != revision) {
+    if (revision != current.parent_revision || archive["revision"].get<std::string>() != revision) {
       error = "archive " + current.parent_compaction_id + " revision does not verify";
       return false;
     }
-    if (archive.value("successorRevision", std::string()) != successor_revision) {
+    if (archive["successorRevision"].get<std::string>() != successor_revision) {
       error = "archive " + current.parent_compaction_id + " is not linked to its successor";
       return false;
     }
@@ -523,7 +739,12 @@ bool SessionStore::VerifyLineage(const protocol::SessionMetadata& metadata,
       error = "archive " + current.parent_compaction_id + " has no generation marker";
       return false;
     }
-    marker = MarkerFromJson(archive["historyArtifact"]);
+    HistoryGenerationMarker parent_marker;
+    if (!MarkerFromJson(archive["historyArtifact"], parent_marker, error)) {
+      error += " in archive " + current.parent_compaction_id;
+      return false;
+    }
+    marker = std::move(parent_marker);
   }
   return true;
 }
@@ -541,17 +762,7 @@ std::vector<LedgerEntry> SessionStore::LoadLedgerEntries(
     const protocol::SessionMetadata& metadata, std::string& error) {
   const SessionPaths paths = PathsFor(metadata);
   std::vector<LedgerEntry> entries;
-  for (const json& value : shared::ReadJsonLines(paths.ledger, error)) {
-    std::optional<agent_runtime::Message> message = MessageFromJson(value);
-    if (!message) continue;
-    LedgerEntry entry;
-    // A line written before ids existed is addressed by its position, which is
-    // stable for a given ledger file.
-    const std::string id = value.value("id", std::string());
-    entry.id = id.empty() ? "m" + std::to_string(entries.size()) : id;
-    entry.message = std::move(*message);
-    entries.push_back(std::move(entry));
-  }
+  if (!ReadLedgerEntries(paths.ledger, entries, error)) return {};
   return entries;
 }
 

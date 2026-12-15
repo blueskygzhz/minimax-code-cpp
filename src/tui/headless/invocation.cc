@@ -4,6 +4,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "config/data_dir.h"
 #include "shared/strings.h"
 
 namespace mcode::tui {
@@ -13,6 +14,10 @@ namespace {
 shared::Error InvocationError(std::string message) {
   return shared::Error{shared::ErrorCategory::kConfig, "INVALID_ARGUMENT", std::move(message),
                        false};
+}
+
+shared::Error InvalidProfileError(const std::string& source, const std::string& reason) {
+  return shared::ConfigError("INVALID_PROFILE", "invalid " + source + ": " + reason);
 }
 
 bool ReadFile(const fs::path& path, std::string& out, std::string& error) {
@@ -119,6 +124,11 @@ bool ParseExecArgs(const std::vector<std::string>& args, RawExecOptions& out,
       out.diagnostics_dir = value;
     } else if (arg == "--profile") {
       if (!take_value(value)) return false;
+      std::string profile_error;
+      if (!config::ValidateProfileName(value, profile_error)) {
+        error = InvalidProfileError("--profile", profile_error);
+        return false;
+      }
       out.profile = value;
     } else if (arg == "--system-prompt") {
       if (!take_value(value)) return false;
@@ -157,6 +167,27 @@ bool ParseExecArgs(const std::vector<std::string>& args, RawExecOptions& out,
 bool ResolveInvocation(const RawExecOptions& raw, const std::string& stdin_text,
                        const std::string& default_model, ResolvedInvocation& out,
                        shared::Error& error) {
+  // Validate the selected profile before workspace canonicalization or any file
+  // access. An explicit --profile takes precedence over MINIMAX_PROFILE,
+  // matching the TUI resolver.
+  std::string profile_error;
+  if (raw.profile) {
+    if (!config::ValidateProfileName(*raw.profile, profile_error)) {
+      error = InvalidProfileError("--profile", profile_error);
+      return false;
+    }
+  } else {
+    const char* explicit_data_dir = std::getenv("MINIMAX_DATA_DIR");
+    if (explicit_data_dir == nullptr || *explicit_data_dir == '\0') {
+      const char* env_profile = std::getenv("MINIMAX_PROFILE");
+      if (env_profile != nullptr && *env_profile != '\0' &&
+          !config::ValidateProfileName(env_profile, profile_error)) {
+        error = InvalidProfileError("MINIMAX_PROFILE", profile_error);
+        return false;
+      }
+    }
+  }
+
   // --- prompt ---------------------------------------------------------------
   if (raw.prompt_words.size() > 1) {
     error = InvocationError("too many arguments: quote the prompt as one argument.");

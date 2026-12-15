@@ -61,10 +61,12 @@ bool AtLeast(const int version[3], const int minimum[3]) {
 // (only with resolve_from_cwd) -> `mcode` on PATH. The reference's installed-package step, the
 // .cmd shims and the node runtime selection are Node-only and do not apply to a native binary.
 
-// The child's value wins over the host's, because the child receives the same environment.
-std::string EnvValue(const std::map<std::string, std::string>& env, const char* key) {
-  const auto found = env.find(key);
-  if (found != env.end()) return found->second;
+// CLI lookup uses the supplied replacement environment, or the host environment when unset.
+std::string EnvValue(const Environment& env, const char* key) {
+  if (env.has_value()) {
+    const auto found = env->find(key);
+    return found == env->end() ? std::string() : found->second;
+  }
   const char* value = std::getenv(key);
   return value == nullptr ? std::string() : std::string(value);
 }
@@ -82,7 +84,7 @@ std::string Absolute(const std::string& path) {
 }
 
 // Like findOnPath() in the reference: empty PATH entries are skipped.
-std::string FindOnPath(const std::string& name, const std::map<std::string, std::string>& env) {
+std::string FindOnPath(const std::string& name, const Environment& env) {
   const std::string path_value = EnvValue(env, "PATH");
   std::size_t start = 0;
   while (start <= path_value.size()) {
@@ -162,7 +164,8 @@ std::string ResolveCli(const ClientOptions& options) {
 
 // Runs `bin --version` and rejects a CLI that cannot report a version or is older than the
 // minimum (packages/code-sdk/src/version.ts checkCliVersion).
-void CheckCliVersion(const std::string& bin, const std::map<std::string, std::string>& env) {
+void CheckCliVersion(const std::string& bin, const Environment& env,
+                     const EnvironmentMap& env_overrides) {
   std::string output;
   const ProcessResult probe = ExecStream(
       bin, {"--version"}, "", "", env, kVersionTimeoutMs,
@@ -170,7 +173,7 @@ void CheckCliVersion(const std::string& bin, const std::map<std::string, std::st
         output += line + "\n";
         return LineAction::kContinue;
       },
-      nullptr);
+      nullptr, env_overrides);
   int version[3] = {0, 0, 0};
   if (probe.exit_code != 0 || !ParseVersion(output, version)) {
     throw Error(ErrorKind::kVersion,
@@ -200,7 +203,9 @@ std::string MCode::EnsureCli(const ClientOptions& options, CliState& state) {
   std::lock_guard<std::mutex> lock(state.mutex);
   if (!state.bin.empty()) return state.bin;
   std::string bin = ResolveCli(options);
-  CheckCliVersion(bin, options.env);
+  EnvironmentMap env_overrides;
+  if (!options.data_dir.empty()) env_overrides["MINIMAX_DATA_DIR"] = options.data_dir;
+  CheckCliVersion(bin, options.env, env_overrides);
   state.bin = bin;
   return bin;
 }

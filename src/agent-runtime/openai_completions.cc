@@ -1,5 +1,6 @@
 #include "agent-runtime/openai_completions.h"
 
+#include <algorithm>
 #include <map>
 #include <optional>
 #include <string>
@@ -14,6 +15,12 @@ std::string JoinUrl(const std::string& base, const std::string& path) {
   std::string root = base;
   while (!root.empty() && root.back() == '/') root.pop_back();
   return root + path;
+}
+
+std::int64_t TokenCount(const json& object, const char* key, std::int64_t fallback = 0) {
+  auto value = object.find(key);
+  if (value == object.end() || !value->is_number()) return fallback;
+  return value->get<std::int64_t>();
 }
 
 json ConvertUser(const UserMessage& message) {
@@ -151,12 +158,18 @@ class OpenAICompletionsSink : public StreamEventSink {
         if (callbacks_.on_text_delta) callbacks_.on_text_delta(piece);
       }
     }
-    if (delta.contains("reasoning_content") && delta["reasoning_content"].is_string()) {
-      std::string piece = delta["reasoning_content"].get<std::string>();
-      if (!piece.empty()) {
-        thinking_ += piece;
-        if (callbacks_.on_thinking_delta) callbacks_.on_thinking_delta(piece);
+    const json* reasoning = nullptr;
+    for (const char* field : {"reasoning_content", "reasoning", "reasoning_text"}) {
+      if (delta.contains(field) && delta[field].is_string() &&
+          !delta[field].get_ref<const std::string&>().empty()) {
+        reasoning = &delta[field];
+        break;
       }
+    }
+    if (reasoning != nullptr) {
+      std::string piece = reasoning->get<std::string>();
+      thinking_ += piece;
+      if (callbacks_.on_thinking_delta) callbacks_.on_thinking_delta(piece);
     }
     if (delta.contains("tool_calls") && delta["tool_calls"].is_array()) {
       int position = 0;
@@ -180,18 +193,22 @@ class OpenAICompletionsSink : public StreamEventSink {
 
   void ParseUsage(const json& usage) {
     std::int64_t prompt = usage.value("prompt_tokens", 0);
-    std::int64_t cached = 0;
+    std::int64_t cached = TokenCount(usage, "prompt_cache_hit_tokens");
+    std::int64_t cache_write = 0;
     if (usage.contains("prompt_tokens_details") && usage["prompt_tokens_details"].is_object()) {
-      cached = usage["prompt_tokens_details"].value("cached_tokens", 0);
+      const json& details = usage["prompt_tokens_details"];
+      cached = TokenCount(details, "cached_tokens", cached);
+      cache_write = TokenCount(details, "cache_write_tokens");
     }
-    usage_.input = prompt - cached;
+    usage_.input = std::max<std::int64_t>(0, prompt - cached - cache_write);
     usage_.cache_read = cached;
+    usage_.cache_write = cache_write;
     usage_.output = usage.value("completion_tokens", 0);
     if (usage.contains("completion_tokens_details") &&
         usage["completion_tokens_details"].is_object()) {
       usage_.reasoning = usage["completion_tokens_details"].value("reasoning_tokens", 0);
     }
-    usage_.total_tokens = usage.value("total_tokens", usage_.input + usage_.output + cached);
+    usage_.total_tokens = usage_.input + usage_.output + cached + cache_write;
   }
 
   static json ParseArguments(const std::string& raw) {

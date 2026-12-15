@@ -16,7 +16,7 @@ struct ClientOptions {
   std::string bin;                         // explicit CLI path; a bare name is looked up on PATH
   std::string data_dir;                    // MINIMAX_DATA_DIR
   std::string config_path;                 // --config
-  std::map<std::string, std::string> env;  // extra environment
+  Environment env;                         // unset inherits; a map replaces, including empty
   bool resolve_from_cwd = false;           // also search the working directory (cli_resolver.h)
 };
 

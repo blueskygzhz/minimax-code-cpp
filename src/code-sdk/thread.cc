@@ -91,6 +91,20 @@ std::string FinalResponse(const nlohmann::json& output) {
   return output.dump();
 }
 
+class ThreadRunGuard {
+ public:
+  explicit ThreadRunGuard(std::shared_ptr<std::atomic<bool>> busy) : busy_(std::move(busy)) {
+    if (busy_->exchange(true, std::memory_order_acq_rel)) {
+      throw Error(ErrorKind::kInvocation, "Thread already has a Turn in progress.");
+    }
+  }
+
+  ~ThreadRunGuard() { busy_->store(false, std::memory_order_release); }
+
+ private:
+  std::shared_ptr<std::atomic<bool>> busy_;
+};
+
 void ThrowIfCancelled(const std::atomic<bool>* abort, const std::string& session_id) {
   if (abort != nullptr && abort->load()) {
     throw Error(ErrorKind::kAbort, "The MCode run was cancelled before it started.", -1, "",
@@ -110,6 +124,7 @@ Turn Thread::Run(const std::string& prompt, const RunOptions& run,
 
 Turn Thread::RunWithAbort(const std::string& prompt, const RunOptions& run,
                           const EventHandler& on_event, const std::atomic<bool>* abort) {
+  ThreadRunGuard busy_guard(busy_);
   ValidateThreadOptions(config_.options, !session_id_.empty());
   ValidateRunOptions(run);
   ThrowIfCancelled(abort, session_id_);
@@ -135,11 +150,12 @@ Turn Thread::RunWithAbort(const std::string& prompt, const RunOptions& run,
   input.system_prompt_file = system_prompt.path();
   input.append_system_prompt_file = append_prompt.path();
 
-  std::map<std::string, std::string> env = config_.env;
-  if (!config_.data_dir.empty()) env["MINIMAX_DATA_DIR"] = config_.data_dir;
+  EnvironmentMap env_overrides;
+  if (!config_.data_dir.empty()) env_overrides["MINIMAX_DATA_DIR"] = config_.data_dir;
 
   std::vector<ThreadItem> items;
   std::string last_message_id;
+  std::map<std::string, ItemSnapshotState> snapshots;
   std::optional<ExecResult> result;
   std::string protocol_error;
   std::size_t stdout_line = 0;
@@ -150,8 +166,8 @@ Turn Thread::RunWithAbort(const std::string& prompt, const RunOptions& run,
       run.timeout_ms > 0 ? run.timeout_ms + process_timings.backstop_extra_ms : 0;
 
   const ProcessResult process = ExecStream(
-      bin, BuildExecArgs(input), PromptPayload(prompt), config_.options.cwd, env, backstop_ms,
-      [&](const std::string& line) {
+      bin, BuildExecArgs(input), PromptPayload(prompt), config_.options.cwd, config_.env,
+      backstop_ms, [&](const std::string& line) {
         ++stdout_line;
         nlohmann::json event;
         bool blank = false;
@@ -171,11 +187,12 @@ Turn Thread::RunWithAbort(const std::string& prompt, const RunOptions& run,
         }
         if (session_id_.empty()) session_id_ = event.value("sessionId", std::string());
         const std::string type = event.value("type", std::string());
-        if (type.rfind("item.", 0) == 0) MergeItemEvent(event, items, last_message_id);
-        if (on_event) on_event(event);
+        const bool emit_event =
+            type.rfind("item.", 0) != 0 || MergeItemEvent(event, items, last_message_id, snapshots);
+        if (emit_event && on_event) on_event(event);
         return result.has_value() ? LineAction::kCompleted : LineAction::kContinue;
       },
-      abort);
+      abort, env_overrides);
 
   items_ = items;
 

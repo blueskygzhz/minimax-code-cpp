@@ -19,10 +19,67 @@ fs::path HomeDir() {
 
 }  // namespace
 
+bool ValidateProfileName(const std::string& profile, std::string& error) {
+  const auto is_alnum = [](char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+  };
+  bool valid = !profile.empty() && profile.size() <= 64 && is_alnum(profile.front());
+  for (char c : profile) {
+    if (!(is_alnum(c) || c == '.' || c == '_' || c == '-')) valid = false;
+  }
+  if (profile.find("..") != std::string::npos || (!profile.empty() && profile.back() == '.')) {
+    valid = false;
+  }
+  if (!valid) {
+    error =
+        "use 1-64 letters, numbers, dot, underscore, or hyphen (must start "
+        "with a letter or "
+        "number).";
+    return false;
+  }
+
+  std::string lower = profile;
+  for (char& c : lower) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+  }
+  const std::size_t dot = lower.find('.');
+  const std::string stem = lower.substr(0, dot);
+  if (stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" ||
+      (stem.size() == 4 && (stem.compare(0, 3, "com") == 0 || stem.compare(0, 3, "lpt") == 0) &&
+       stem[3] >= '1' && stem[3] <= '9')) {
+    error = "that name is reserved on Windows.";
+    return false;
+  }
+  error.clear();
+  return true;
+}
+
 fs::path ResolveDataDir(const std::optional<std::string>& profile, std::string& error) {
+  error.clear();
+  std::optional<std::string> effective_profile;
+  if (profile.has_value()) {
+    effective_profile = *profile;
+    std::string validation_error;
+    if (!ValidateProfileName(*effective_profile, validation_error)) {
+      error = "invalid --profile: " + validation_error;
+      return fs::path();
+    }
+  }
+
   if (const char* explicit_dir = std::getenv("MINIMAX_DATA_DIR");
       explicit_dir != nullptr && *explicit_dir != '\0') {
     return fs::path(explicit_dir);
+  }
+  if (!profile.has_value()) {
+    if (const char* env_profile = std::getenv("MINIMAX_PROFILE");
+        env_profile != nullptr && *env_profile != '\0') {
+      effective_profile = env_profile;
+      std::string validation_error;
+      if (!ValidateProfileName(*effective_profile, validation_error)) {
+        error = "invalid MINIMAX_PROFILE: " + validation_error;
+        return fs::path();
+      }
+    }
   }
   fs::path home = HomeDir();
   if (home.empty()) {
@@ -30,8 +87,8 @@ fs::path ResolveDataDir(const std::optional<std::string>& profile, std::string& 
     return fs::path();
   }
   std::string basename = kDataDirBasename;
-  if (profile && !profile->empty()) {
-    basename += "-" + *profile;
+  if (effective_profile && *effective_profile != "default") {
+    basename += "-" + *effective_profile;
   }
   return home / basename;
 }

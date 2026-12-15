@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include "code-sdk/types.h"
+
 namespace mcode::sdk {
 
 // Shutdown budget of the CLI (60 s) plus startup slack (30 s): the SDK timer starts at spawn,
@@ -58,8 +60,8 @@ using LineHandler = std::function<LineAction(const std::string& line)>;
 // Throws Error(kInvocation) when the pipes or the child cannot be created.
 ProcessResult ExecStream(const std::string& bin, const std::vector<std::string>& args,
                          const std::string& stdin_text, const std::string& cwd,
-                         const std::map<std::string, std::string>& env,
-                         std::int64_t backstop_ms, const LineHandler& on_line,
-                         const std::atomic<bool>* abort);
+                         const Environment& env, std::int64_t backstop_ms,
+                         const LineHandler& on_line, const std::atomic<bool>* abort,
+                         const EnvironmentMap& env_overrides = {});
 
 }  // namespace mcode::sdk

@@ -24,8 +24,18 @@ def read(path):
 def template(source, name):
     marker = source.index("const " + name + " ")
     start = source.index("`", source.index("=", marker)) + 1
-    end = source.index("`;", start)
-    return source[start:end]
+    end = start
+    while True:
+        end = source.index("`", end)
+        # Ignore escaped backticks; only an even backslash run can close the template.
+        backslashes = 0
+        cursor = end - 1
+        while cursor >= start and source[cursor] == "\\":
+            backslashes += 1
+            cursor -= 1
+        if backslashes % 2 == 0 and source.startswith(";", end + 1):
+            return source[start:end]
+        end += 1
 
 
 def unescape(text):

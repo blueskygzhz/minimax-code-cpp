@@ -62,8 +62,8 @@ std::string PromptText(const nlohmann::json& params, std::vector<std::string>& u
   return DecodePrompt(params.value("prompt", nlohmann::json()), unsupported);
 }
 
-const char* StopReasonFor(protocol::ExecStatus status) {
-  switch (status) {
+const char* StopReasonFor(const app::RunOutcome& outcome) {
+  switch (outcome.status) {
     case protocol::ExecStatus::kSucceeded:
       return StopReasonEndTurn();
     case protocol::ExecStatus::kCancelled:
@@ -72,7 +72,10 @@ const char* StopReasonFor(protocol::ExecStatus status) {
     case protocol::ExecStatus::kLimitExceeded:
       return StopReasonMaxTurnRequests();
     case protocol::ExecStatus::kFailed:
-      return StopReasonRefusal();
+      throw RpcError::Internal(
+          outcome.error.message.empty()
+              ? "MiniMax Code Runtime failed."
+              : "MiniMax Code Runtime failed: " + outcome.error.message);
   }
   return StopReasonEndTurn();
 }
@@ -507,6 +510,15 @@ nlohmann::json Server::SessionLoad(const nlohmann::json& params, bool replay) {
   if (!store_.Load(session_id, metadata, error)) {
     throw RpcError::ResourceNotFound("Session " + session_id + " was not found.");
   }
+  std::vector<agent_runtime::Message> history;
+  if (replay) {
+    // Validate the history before attaching the Session or replaying partial updates.
+    error.clear();
+    history = store_.LoadLedger(metadata, error);
+    if (!error.empty()) {
+      throw RpcError::Internal("cannot load Session history: " + error);
+    }
+  }
   const std::string cwd = params.value("cwd", std::string());
   if (!cwd.empty()) metadata.workspace_dir = fs::path(cwd).lexically_normal().string();
 
@@ -522,7 +534,6 @@ nlohmann::json Server::SessionLoad(const nlohmann::json& params, bool replay) {
   if (replay) {
     // The ledger is replayed as message chunks so a loading client sees the
     // conversation it asked for. Tool calls are not replayed.
-    std::vector<agent_runtime::Message> history = store_.LoadLedger(metadata, error);
     for (const agent_runtime::Message& message : history) {
       if (const auto* user = std::get_if<agent_runtime::UserMessage>(&message)) {
         if (user->text.rfind("<system-reminder>", 0) == 0) continue;
@@ -577,7 +588,11 @@ nlohmann::json Server::SessionFork(const nlohmann::json& params) {
   fork.updated_at_ms = fork.created_at_ms;
   fork.title = source.title.empty() ? "Fork" : source.title;
 
+  error.clear();
   std::vector<agent_runtime::Message> history = store_.LoadLedger(source, error);
+  if (!error.empty()) {
+    throw RpcError::Internal("cannot load Session history for fork: " + error);
+  }
   for (auto it = history.begin(); it != history.end();) {
     const auto* user = std::get_if<agent_runtime::UserMessage>(&*it);
     if (user != nullptr && user->text.rfind("<system-reminder>", 0) == 0) {
@@ -625,16 +640,30 @@ nlohmann::json Server::SessionList(const nlohmann::json& params) {
 }
 
 nlohmann::json Server::SessionClose(const nlohmann::json& params) {
-  std::shared_ptr<SessionState> session = FindSession(params);
-  if (session) {
-    {
-      std::lock_guard<std::mutex> lock(session->state_mutex);
-      session->prompt_stopping = session->prompt_running;
-    }
-    session->cancel.store(true);
-    session->closed = true;
+  const std::string session_id =
+      params.is_object() ? params.value("sessionId", std::string()) : std::string();
+  if (session_id.empty()) throw RpcError::InvalidParams("sessionId is required.");
+
+  // Closing is only valid for an ACP attachment owned by this Server. Do not
+  // let FindSession re-attach a persisted Session after it has been closed.
+  std::shared_ptr<SessionState> session;
+  {
     std::lock_guard<std::mutex> lock(mutex_);
-    sessions_.erase(session->session_id);
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end()) {
+      throw RpcError::ResourceNotFound("Session " + session_id + " is not attached.");
+    }
+    session = it->second;
+  }
+  {
+    std::lock_guard<std::mutex> lock(session->state_mutex);
+    session->prompt_stopping = session->prompt_running;
+  }
+  session->cancel.store(true);
+  session->closed = true;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sessions_.erase(session_id);
   }
   return nlohmann::json::object();
 }
@@ -784,7 +813,7 @@ nlohmann::json PromptResultJson(const app::RunOutcome& outcome) {
     meta["error"] = nlohmann::json{{"message", outcome.error.message},
                                    {"code", outcome.error.code}};
   }
-  nlohmann::json result{{"stopReason", StopReasonFor(outcome.status)},
+  nlohmann::json result{{"stopReason", StopReasonFor(outcome)},
                         {"_meta", nlohmann::json{{"minimax-code/turn", meta}}}};
   if (outcome.usage.total_tokens > 0) result["usage"] = UsageJson(outcome.usage);
   return result;
@@ -1213,7 +1242,11 @@ nlohmann::json Server::SideQuestion(const nlohmann::json& params) {
   if (!store_.Load(parent->session_id, parent_metadata, error)) {
     throw RpcError::ResourceNotFound("Session " + parent->session_id + " was not found.");
   }
+  error.clear();
   std::vector<agent_runtime::Message> history = store_.LoadLedger(parent_metadata, error);
+  if (!error.empty()) {
+    throw RpcError::Internal("cannot load Session history for side question: " + error);
+  }
   const bool has_reply =
       std::any_of(history.begin(), history.end(), [](const agent_runtime::Message& message) {
         const auto* assistant = std::get_if<agent_runtime::AssistantMessage>(&message);
@@ -1594,14 +1627,20 @@ nlohmann::json Server::DelegationTranscript(const nlohmann::json& params) {
   std::vector<agent_runtime::Message> history;
   protocol::SessionMetadata metadata;
   std::string error;
-  if (store_.Load(target, metadata, error)) {
-    for (app::LedgerEntry& entry : store_.LoadLedgerEntries(metadata, error)) {
-      if (const auto* user = std::get_if<agent_runtime::UserMessage>(&entry.message)) {
-        if (user->text.rfind("<system-reminder>", 0) == 0) continue;
-      }
-      ids.push_back(entry.id);
-      history.push_back(std::move(entry.message));
+  if (!store_.Load(target, metadata, error)) {
+    throw RpcError::ResourceNotFound("Delegated Session " + target + " was not found.");
+  }
+  error.clear();
+  std::vector<app::LedgerEntry> entries = store_.LoadLedgerEntries(metadata, error);
+  if (!error.empty()) {
+    throw RpcError::Internal("cannot load delegated Session history: " + error);
+  }
+  for (app::LedgerEntry& entry : entries) {
+    if (const auto* user = std::get_if<agent_runtime::UserMessage>(&entry.message)) {
+      if (user->text.rfind("<system-reminder>", 0) == 0) continue;
     }
+    ids.push_back(entry.id);
+    history.push_back(std::move(entry.message));
   }
   const agent_modules::subagent::EntryWindow window =
       agent_modules::subagent::SliceEntries(ids, limit, before);

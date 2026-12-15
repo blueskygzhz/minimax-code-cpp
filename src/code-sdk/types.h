@@ -17,6 +17,10 @@ enum class PermissionPolicy { kSmart, kFull, kOff };
 enum class ContextMode { kStandard, kLightweight };
 enum class PromptMode { kTui, kCoding, kWork };
 
+// `nullopt` inherits the host environment; a present map replaces it, including when empty.
+using EnvironmentMap = std::map<std::string, std::string>;
+using Environment = std::optional<EnvironmentMap>;
+
 const char* PolicyName(PermissionPolicy policy);
 const char* ContextModeName(ContextMode mode);
 const char* PromptModeName(PromptMode mode);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <system_error>
+#include <vector>
 
 #include "agent-modules/permission/bash_safety.h"
 #include "agent-modules/permission/rule_model.h"
@@ -27,6 +28,75 @@ fs::path ResolvePath(const fs::path& workspace, const std::string& path) {
   fs::path candidate(path);
   if (candidate.is_absolute()) return candidate.lexically_normal();
   return (workspace / candidate).lexically_normal();
+}
+
+bool CanonicalizePath(const fs::path &path, fs::path &canonical) {
+  std::error_code ec;
+  canonical = fs::weakly_canonical(path, ec);
+  return !ec;
+}
+
+bool ResolvePathIdentities(const fs::path &path,
+                           std::vector<fs::path> &identities) {
+  identities = {path.lexically_normal()};
+  fs::path current = identities.front();
+  for (std::size_t hop = 0; hop < 40; ++hop) {
+    std::error_code ec;
+    const fs::file_status status = fs::symlink_status(current, ec);
+    if (ec || !fs::is_symlink(status))
+      break;
+
+    const fs::path target = fs::read_symlink(current, ec);
+    if (ec)
+      return false;
+    current = (target.is_absolute() ? target : current.parent_path() / target)
+                  .lexically_normal();
+    if (std::find(identities.begin(), identities.end(), current) !=
+        identities.end())
+      return false;
+    identities.push_back(current);
+  }
+
+  std::error_code ec;
+  const fs::file_status status = fs::symlink_status(current, ec);
+  if (!ec && fs::is_symlink(status))
+    return false;
+
+  fs::path canonical;
+  if (!CanonicalizePath(path, canonical))
+    return false;
+  if (std::find(identities.begin(), identities.end(), canonical) ==
+      identities.end()) {
+    identities.push_back(std::move(canonical));
+  }
+  return true;
+}
+
+bool IsWithinAnyAllowedRoot(const fs::path &path, const Context &context) {
+  std::vector<fs::path> roots;
+  if (!context.working_directory.empty())
+    roots.push_back(context.working_directory);
+  for (const fs::path &root : context.allowed_working_paths) {
+    if (!root.empty())
+      roots.push_back(root);
+  }
+  for (const fs::path &root : roots) {
+    if (IsWithin(root, path))
+      return true;
+    fs::path canonical_root;
+    if (CanonicalizePath(root, canonical_root) &&
+        IsWithin(canonical_root, path))
+      return true;
+  }
+  return false;
+}
+
+bool AreWithinAllowedRoots(const std::vector<fs::path> &identities,
+                           const Context &context) {
+  return std::all_of(identities.begin(), identities.end(),
+                     [&](const fs::path &identity) {
+                       return IsWithinAnyAllowedRoot(identity, context);
+                     });
 }
 
 std::string PathArgument(const nlohmann::json& input) {
@@ -110,36 +180,57 @@ Decision Engine::Check(const std::string& tool_name, const nlohmann::json& input
   return CheckGeneric(tool_name);
 }
 
-Decision Engine::CheckFs(const std::string& tool_name, const nlohmann::json& input) const {
+Decision Engine::CheckFs(const std::string &tool_name,
+                         const nlohmann::json &input) const {
   const std::string raw = PathArgument(input);
   if (raw.empty()) {
     // grep/glob without a path search the workspace.
     return Make(Behavior::kAllow, "pathValidation", "No path argument.");
   }
-  if (IsSensitivePath(raw) || IsSensitivePath(ResolvePath(context_.working_directory, raw).generic_string())) {
-    return Make(Behavior::kDeny, "sensitivePath",
-                "The path matches the sensitive-file deny list: " + raw, true);
-  }
+
   const fs::path resolved = ResolvePath(context_.working_directory, raw);
-  bool allowed_root = IsWithin(context_.working_directory, resolved);
-  for (const fs::path& root : context_.allowed_working_paths) {
-    if (IsWithin(root, resolved)) allowed_root = true;
+  std::vector<fs::path> identities;
+  if (!ResolvePathIdentities(resolved, identities)) {
+    return Make(Behavior::kAsk, "pathValidation",
+                "The path could not be resolved safely: " + raw);
   }
-  if (IsWriteTool(tool_name)) {
-    if (IsDangerousFile(raw)) {
-      return Make(Behavior::kAsk, "safetyCheck",
-                  "Writing " + raw + " requires explicit approval (shell or credential file).");
+  for (const fs::path &identity : identities) {
+    if (IsSensitivePath(identity.generic_string())) {
+      return Make(Behavior::kDeny, "sensitivePath",
+                  "The path matches the sensitive-file deny list: " + raw,
+                  true);
     }
-    if (!allowed_root) {
+  }
+
+  if (IsWriteTool(tool_name)) {
+    const auto dangerous = std::find_if(
+        identities.begin(), identities.end(), [](const fs::path &path) {
+          return IsDangerousFile(path.generic_string());
+        });
+    if (dangerous != identities.end()) {
+      return Make(
+          Behavior::kAsk, "safetyCheck",
+          "Writing " + raw +
+              " requires explicit approval (shell or credential file).");
+    }
+    if (!AreWithinAllowedRoots(identities, context_)) {
       return Make(Behavior::kAsk, "pathValidation",
                   raw + " is outside the workspace.");
     }
-    return Make(Behavior::kAllow, "pathValidation", "Write is inside the workspace.");
+    return Make(Behavior::kAllow, "pathValidation",
+                "Write is inside the workspace.");
   }
-  // Reads outside the workspace are allowed unless sensitive; the reference
-  // asks, but a headless Run cannot approve and read-only access is bounded by
-  // the sensitive list.
-  return Make(Behavior::kAllow, "pathValidation", "Read is allowed.");
+
+  // Reads through a workspace symlink stay usable, but the real target still
+  // receives sensitive-path checks above. A direct path outside every allowed
+  // root requires an explicit rule or a permission mode that already allowed
+  // it.
+  if (IsWithinAnyAllowedRoot(resolved, context_)) {
+    return Make(Behavior::kAllow, "pathValidation",
+                "Read is inside the workspace.");
+  }
+  return Make(Behavior::kAsk, "pathValidation",
+              raw + " is outside the workspace.");
 }
 
 Decision Engine::CheckBash(const nlohmann::json& input) const {

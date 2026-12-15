@@ -51,6 +51,21 @@ namespace system_reminder = mcode::agent_modules::system_reminder;
 
 namespace {
 
+constexpr char kLightweightSystemPrompt[] =
+    "You are MiniMax Code in lightweight mode, optimized for conversation and general knowledge "
+    "questions.\n"
+    "Answer directly and concisely. Follow explicit user language and formatting requests.\n\n"
+    "This mode exposes no tools and omits the full coding prompt, workspace and project instructions, "
+    "Skills catalog, memory blocks, MCP schemas, and full environment block from provider context.\n"
+    "Do not claim to inspect or change local files. If a request needs coding or tools, explain that "
+    "the user must start a new standard session with `mcode --mode standard` or `mcode exec --mode "
+    "standard`; standard is also the default when `--mode` is omitted.";
+
+bool IsLightweightRootSession(const protocol::SessionMetadata& session) {
+  return session.context_mode == protocol::ContextMode::kLightweight && session.has_session_kind &&
+         session.kind == protocol::SessionKind::kConversation && session.parent_session_id.empty();
+}
+
 std::string ModelReferenceOf(const agent_runtime::ModelReference& reference) {
   std::string text = reference.provider_id + "/" + reference.model_id;
   if (!reference.variant.empty()) text += "#" + reference.variant;
@@ -218,10 +233,18 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
   agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id);
 
   ar::Context context;
+  error.clear();
   context.messages = store_.LoadLedger(session, error);
+  if (!error.empty()) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kInternal, "SESSION_READ", error,
+                                       false}));
+  }
   ac::SystemPromptOptions prompt_options;
   prompt_options.mode = request.prompt_mode;
   prompt_options.workspace = request.workspace;
+  prompt_options.project_root = request.project_root;
+  prompt_options.data_dir = store_.paths().root.parent_path();
   prompt_options.model_reference = outcome.model_reference;
   prompt_options.replace = request.system_prompt;
   prompt_options.append = request.append_system_prompt;
@@ -389,7 +412,13 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
 
   // --- Context ---------------------------------------------------------------
   ar::Context context;
+  error.clear();
   context.messages = store_.LoadLedger(session, error);
+  if (!error.empty()) {
+    return finish(Failed(protocol::ExecStatus::kFailed,
+                         shared::Error{shared::ErrorCategory::kInternal, "SESSION_READ", error,
+                                       false}));
+  }
 
   plugin_hooks::Coordinator hooks(config_.hooks);
   if (!hooks.empty()) {
@@ -415,6 +444,8 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   ac::SystemPromptOptions prompt_options;
   prompt_options.mode = request.prompt_mode;
   prompt_options.workspace = request.workspace;
+  prompt_options.project_root = request.project_root;
+  prompt_options.data_dir = store_.paths().root.parent_path();
   prompt_options.model_reference = outcome.model_reference;
   prompt_options.replace = request.system_prompt;
   prompt_options.append = request.append_system_prompt;
@@ -761,15 +792,18 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
 
   // Assembly: system-prompt contributions append to the identity prompt, and
   // each reminder provider adds one `<system-reminder>` block ahead of the prompt.
+  const bool lightweight_root = IsLightweightRootSession(session);
   const std::string extension_prompt = extensions.SystemPrompt(turn_ctx);
   if (!extension_prompt.empty()) {
     context.system_prompt += (context.system_prompt.empty() ? "" : "\n\n") + extension_prompt;
   }
-  std::size_t prompt_index = context.messages.size() - 1;
-  for (const agent_extension::Reminder& reminder : extensions.Reminders(turn_ctx)) {
-    context.messages.insert(context.messages.begin() + static_cast<std::ptrdiff_t>(prompt_index),
-                            ar::UserMessage{reminder.content, ar::NowMillis()});
-    ++prompt_index;
+  if (!lightweight_root) {
+    std::size_t prompt_index = context.messages.size() - 1;
+    for (const agent_extension::Reminder& reminder : extensions.Reminders(turn_ctx)) {
+      context.messages.insert(context.messages.begin() + static_cast<std::ptrdiff_t>(prompt_index),
+                              ar::UserMessage{reminder.content, ar::NowMillis()});
+      ++prompt_index;
+    }
   }
 
   ac::TurnOptions turn_options;
@@ -794,8 +828,11 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
     turn_options.deadline_ms = ar::NowMillis() + *request.timeout_ms;
   }
 
+  if (lightweight_root) context.system_prompt = kLightweightSystemPrompt;
+  ac::ToolRegistry no_tools;
+  const ac::ToolRegistry& turn_tools = lightweight_root ? no_tools : tools;
   ac::TurnResult turn =
-      ac::RunTurn(*provider, model, context, tools, events, turn_options);
+      ac::RunTurn(*provider, model, context, turn_tools, events, turn_options);
   // The Turn ended: the segment profile looks at the history it left (spec 11.1).
   if (segment_ && segment_route) {
     agent_modules::segment_compaction::SegmentCall ended;

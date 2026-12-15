@@ -38,6 +38,12 @@ Truncated TruncateHead(const std::string& text, std::size_t max_lines = kMaxLine
 Truncated TruncateTail(const std::string& text, std::size_t max_lines = kMaxLines,
                        std::size_t max_bytes = kMaxBytes);
 
+enum class ReadFileKind { kRegular, kDirectory, kOther, kUnavailable };
+
+// Classifies the target of `path` (following symlinks). Unavailable covers
+// missing paths and filesystem status errors.
+ReadFileKind GetReadFileKind(const std::filesystem::path& path);
+
 std::optional<std::string> ReadFileBytes(const std::filesystem::path& path);
 
 // Glob match with '*', '?', '[...]' and '**'. Patterns without '/' match the
