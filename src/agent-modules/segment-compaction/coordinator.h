@@ -35,6 +35,8 @@ namespace mcode::agent_modules::segment_compaction {
 struct SegmentRoute {
   agent_runtime::ModelConfig model;
   std::shared_ptr<agent_runtime::Provider> provider;
+  // Only routes whose host explicitly allows sharing may reuse the main request prefix.
+  bool shared_prefix_allowed = false;
 };
 
 // One model call the profile decides about: the Turn, its context as the call sees it, and what
@@ -304,8 +306,11 @@ class SegmentCompactionCoordinator {
   };
 
   struct GenerateInput {
+    std::string session_id;
     std::vector<agent_runtime::Message> covered;
     SegmentRoute route;
+    // Captured main request snapshot; absent unless a main request context was observed.
+    std::optional<Snapshot> shared_snapshot;
     std::string trigger;
     std::int64_t summary_budget = 0;
     std::int64_t recent_budget = 0;
@@ -332,6 +337,8 @@ class SegmentCompactionCoordinator {
     std::shared_ptr<Job> in_flight;
     std::optional<Generated> ready;
     std::optional<SegmentRoute> last_route;
+    // System prompt and tools captured from the latest BeforeLlm main request.
+    std::optional<Snapshot> captured_snapshot;
     std::string current_turn;
     // Index of the running Turn's first record in the active history.
     std::size_t turn_start = 0;

@@ -300,6 +300,18 @@ TEST(SegmentProtocolTest, ControlTextIsTheReferenceFixture) {
   EXPECT_EQ(BuildControlText(input), std::string(kFixtureControl));
 }
 
+TEST(SegmentProtocolTest, SharedPrefixControlUsesTheReferenceProtocolWrapper) {
+  ControlInput input;
+  input.index = {ControlIndexLine{1, "user", "帮我看看 foo.cc"},
+                 ControlIndexLine{2, "coordinator", "好的，先读文件"}};
+  input.summary_budget_tokens = 4321;
+  const std::string expected =
+      std::string(kSegmentSharedPrefixPreamble) + "\n\n<checkpoint-protocol>\n" +
+      SegmentProtocol() + "\n</checkpoint-protocol>\n\n" + kFixtureControl + "\n\n" +
+      kSegmentSharedPrefixTrailer;
+  EXPECT_EQ(BuildSharedPrefixControlText(input), expected);
+}
+
 TEST(SegmentProtocolTest, ProtocolNamesTheFiveHeadingsInOrder) {
   const std::vector<std::string>& headings = SummaryHeadings();
   ASSERT_EQ(headings.size(), 5u);
@@ -464,6 +476,163 @@ TEST(SegmentCoordinatorTest, CheckpointRequestUsesTheReferenceOutputBudget) {
   // min(max(4/5 * 16384, 1/8 * 200000), configured 100000)
   EXPECT_EQ(models.front().max_tokens, 25000);
   EXPECT_EQ(harness.route.model.max_tokens, 100000);
+}
+
+TEST(SegmentCoordinatorTest, SharedPrefixRequestReusesTheCapturedMainContext) {
+  Harness harness(AlwaysAnswer(ValidAnswer()));
+  harness.route.shared_prefix_allowed = true;
+  ar::Message assistant = Reply("answer");
+  std::get<ar::AssistantMessage>(assistant).content.insert(
+      std::get<ar::AssistantMessage>(assistant).content.begin(), ar::ThinkingBlock{"private"});
+  ar::Context context = MakeContext({User(TextOfTokens(5000), 10), assistant, User("latest", 30)});
+  ar::ToolSpec tool;
+  tool.name = "read";
+  tool.description = "Read a file";
+  tool.parameters = nlohmann::json{{"type", "object"}};
+  context.tools.push_back(tool);
+  ASSERT_TRUE(harness.coordinator->BeforeLlm(harness.Call("s", "t1", context)).has_value());
+
+  const auto compact = harness.coordinator->CompactManual(harness.Call("s", "t1", context),
+                                                           context.messages.size());
+  SCOPED_TRACE(harness.TraceOutcomes("failed").empty() ? "no failed trace"
+                                                        : harness.TraceOutcomes("failed").back());
+  ASSERT_TRUE(compact.has_value());
+  const std::vector<ar::Context> requests = harness.provider->requests();
+  ASSERT_EQ(requests.size(), 1u);
+  const ar::Context& request = requests.front();
+  EXPECT_EQ(request.system_prompt, context.system_prompt);
+  ASSERT_EQ(request.tools.size(), 1u);
+  EXPECT_EQ(request.tools.front().name, tool.name);
+  EXPECT_EQ(request.tools.front().description, tool.description);
+  EXPECT_EQ(request.tools.front().parameters, tool.parameters);
+  ASSERT_EQ(request.messages.size(), context.messages.size() + 1);
+  const std::vector<ar::Message> prefix(request.messages.begin(), request.messages.end() - 1);
+  EXPECT_EQ(Fingerprint(prefix), Fingerprint(context.messages));
+  ASSERT_EQ(std::get<ar::AssistantMessage>(request.messages[1]).content.size(), 2u);
+  EXPECT_TRUE(std::holds_alternative<ar::ThinkingBlock>(
+      std::get<ar::AssistantMessage>(request.messages[1]).content.front()));
+  ControlInput control;
+  control.index = BuildMessageIndex(context.messages);
+  control.summary_budget_tokens = harness.Budget().shares.summary;
+  EXPECT_EQ(std::get<ar::UserMessage>(request.messages.back()).text,
+            BuildSharedPrefixControlText(control));
+  EXPECT_EQ(std::get<ar::UserMessage>(request.messages.back()).timestamp_ms, 30);
+  EXPECT_EQ(harness.provider->calls(), 1);
+  const std::vector<ar::ModelConfig> models = harness.provider->models();
+  ASSERT_EQ(models.size(), 1u);
+  EXPECT_EQ(models.front().max_tokens, harness.route.model.max_tokens);
+  EXPECT_EQ(models.front().session_id, "s");
+}
+
+TEST(SegmentCoordinatorTest, SharedPrefixToolCallRetriesTheSameCandidateInIsolatedShape) {
+  ar::AssistantMessage tool_call;
+  tool_call.stop_reason = ar::StopReason::kToolUse;
+  tool_call.content.push_back(ar::ToolCallBlock{"c1", "read", nlohmann::json::object()});
+  Harness harness([tool_call](int call, const ar::Context&, const ar::StreamCallbacks&) {
+    return call == 1 ? tool_call : Answer(ValidAnswer());
+  });
+  harness.route.shared_prefix_allowed = true;
+  ar::Message assistant = Reply("answer");
+  std::get<ar::AssistantMessage>(assistant).content.insert(
+      std::get<ar::AssistantMessage>(assistant).content.begin(), ar::ThinkingBlock{"private"});
+  ar::Context context = MakeContext({User(TextOfTokens(5000), 10), assistant, User("latest", 30)});
+  ar::ToolSpec tool;
+  tool.name = "read";
+  tool.description = "Read a file";
+  tool.parameters = nlohmann::json{{"type", "object"}};
+  context.tools.push_back(tool);
+  ASSERT_TRUE(harness.coordinator->BeforeLlm(harness.Call("s", "t1", context)).has_value());
+
+  ASSERT_TRUE(harness.coordinator->CompactManual(harness.Call("s", "t1", context),
+                                                 context.messages.size())
+                  .has_value());
+  const std::vector<ar::Context> requests = harness.provider->requests();
+  ASSERT_EQ(requests.size(), 2u);
+  EXPECT_EQ(requests[0].system_prompt, context.system_prompt);
+  ASSERT_EQ(requests[0].tools.size(), 1u);
+  EXPECT_EQ(requests[0].tools.front().name, tool.name);
+  ASSERT_EQ(requests[0].messages.size(), context.messages.size() + 1);
+  const std::vector<ar::Message> shared_prefix(requests[0].messages.begin(),
+                                               requests[0].messages.end() - 1);
+  EXPECT_EQ(Fingerprint(shared_prefix), Fingerprint(context.messages));
+  ControlInput shared_control;
+  shared_control.index = BuildMessageIndex(context.messages);
+  shared_control.summary_budget_tokens = harness.Budget().shares.summary;
+  EXPECT_EQ(std::get<ar::UserMessage>(requests[0].messages.back()).text,
+            BuildSharedPrefixControlText(shared_control));
+  EXPECT_EQ(requests[1].system_prompt, SegmentProtocol());
+  EXPECT_TRUE(requests[1].tools.empty());
+  const std::vector<ar::Message> isolated = IsolatedTranscript(context.messages);
+  ASSERT_EQ(requests[1].messages.size(), isolated.size() + 1);
+  const std::vector<ar::Message> fallback_prefix(requests[1].messages.begin(),
+                                                 requests[1].messages.end() - 1);
+  EXPECT_EQ(Fingerprint(fallback_prefix), Fingerprint(isolated));
+  ControlInput control;
+  control.index = BuildMessageIndex(context.messages);
+  control.summary_budget_tokens = harness.Budget().shares.summary;
+  EXPECT_EQ(std::get<ar::UserMessage>(requests[1].messages.back()).text, BuildControlText(control));
+  const std::vector<ar::ModelConfig> models = harness.provider->models();
+  ASSERT_EQ(models.size(), 2u);
+  EXPECT_EQ(models[0].max_tokens, models[1].max_tokens);
+  EXPECT_EQ(models[0].session_id, "s");
+  EXPECT_TRUE(models[1].session_id.empty());
+  EXPECT_EQ(harness.route.model.max_tokens, 16384);
+}
+
+TEST(SegmentCoordinatorTest, HigherRequestedEffortSkipsSharedPrefixAndUsesCheckpointEffort) {
+  Harness harness(AlwaysAnswer(ValidAnswer()));
+  harness.route.shared_prefix_allowed = true;
+  harness.route.model.reasoning = true;
+  harness.route.model.effort = "high";
+  ar::Context context =
+      MakeContext({User(TextOfTokens(5000), 10), Reply("answer"), User("latest", 30)});
+  ASSERT_TRUE(harness.coordinator->BeforeLlm(harness.Call("s", "t1", context)).has_value());
+
+  ASSERT_TRUE(harness.coordinator->CompactManual(harness.Call("s", "t1", context),
+                                                 context.messages.size())
+                  .has_value());
+  const std::vector<ar::Context> requests = harness.provider->requests();
+  ASSERT_EQ(requests.size(), 1u);
+  EXPECT_EQ(requests.front().system_prompt, SegmentProtocol());
+  EXPECT_TRUE(requests.front().tools.empty());
+  const std::vector<ar::ModelConfig> models = harness.provider->models();
+  ASSERT_EQ(models.size(), 1u);
+  EXPECT_EQ(models.front().effort, "low");
+  EXPECT_TRUE(models.front().session_id.empty());
+}
+
+TEST(SegmentCoordinatorTest, SharedPrefixProviderErrorEmptyAndTimeoutDoNotFallback) {
+  struct Case {
+    std::string name;
+    ar::AssistantMessage answer;
+  };
+  ar::AssistantMessage empty;
+  empty.stop_reason = ar::StopReason::kStop;
+  ar::AssistantMessage aborted;
+  aborted.stop_reason = ar::StopReason::kAborted;
+  const std::vector<Case> cases = {
+      {"provider error", Failed(503, "upstream failure")},
+      {"empty", empty},
+      // The C++ Provider contract reports timeout as a kError message rather than a distinct status.
+      {"timeout", Failed(0, "timeout")},
+      {"aborted", aborted},
+  };
+  for (const Case& test_case : cases) {
+    SCOPED_TRACE(test_case.name);
+    Harness harness([answer = test_case.answer](int, const ar::Context&,
+                                               const ar::StreamCallbacks&) { return answer; });
+    harness.route.shared_prefix_allowed = true;
+    ar::Context context = MakeContext({User("first", 10), Reply("answer"), User("latest", 30)});
+    ASSERT_TRUE(harness.coordinator->BeforeLlm(harness.Call("s", "t1", context)).has_value());
+    EXPECT_FALSE(harness.coordinator->CompactManual(harness.Call("s", "t1", context),
+                                                    context.messages.size())
+                     .has_value());
+    EXPECT_EQ(harness.provider->calls(), 1);
+    const std::vector<ar::Context> requests = harness.provider->requests();
+    ASSERT_EQ(requests.size(), 1u);
+    EXPECT_EQ(requests.front().system_prompt, context.system_prompt);
+    ASSERT_EQ(requests.front().messages.size(), context.messages.size() + 1);
+  }
 }
 
 TEST(SegmentCoordinatorTest, UnderTheHardLineTheRequestIsSentAsItIs) {

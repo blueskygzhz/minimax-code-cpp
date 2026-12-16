@@ -119,6 +119,8 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
   fs::path path = root_ / "config.yaml";
   std::ofstream(path) << "model: minimax/MiniMax-M3\n"
                          "permission: smart\n"
+                         "compaction:\n"
+                         "  requestShape: isolated\n"
                          "providers:\n"
                          "  minimax:\n"
                          "    baseUrl: https://proxy.invalid/v1\n"
@@ -128,6 +130,28 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
                          "      supportsUsageInStreaming: false\n"
                          "      supportsReasoningEffort: true\n"
                          "      thinkingFormat: openrouter\n"
+                         "      sendSessionAffinityHeaders: false\n"
+                         "      supportsCacheControlOnTools: true\n"
+                         "      supportsStore: false\n"
+                         "      supportsDeveloperRole: true\n"
+                         "      supportsStrictMode: false\n"
+                         "      requiresToolResultName: true\n"
+                         "      requiresAssistantAfterToolResult: true\n"
+                         "      requiresThinkingAsText: true\n"
+                         "      requiresReasoningContentOnAssistantMessages: true\n"
+                         "      zaiToolStream: true\n"
+                         "      supportsLongCacheRetention: false\n"
+                         "      cacheControlFormat: anthropic\n"
+                         "      openRouterRouting:\n"
+                         "        allow_fallbacks: false\n"
+                         "        order:\n"
+                         "          - provider-a\n"
+                         "      vercelGatewayRouting:\n"
+                         "        only:\n"
+                         "          - provider-b\n"
+                         "    thinkingLevelMap:\n"
+                         "      low: PROVIDER_LOW\n"
+                         "      high: PROVIDER_HIGH\n"
                          "    models:\n"
                          "      MiniMax-M3:\n"
                          "        reasoning: false\n"
@@ -138,11 +162,30 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
                          "          maxTokensField: max_completion_tokens\n"
                          "          supportsUsageInStreaming: true\n"
                          "          supportsReasoningEffort: false\n"
-                         "          thinkingFormat: qwen\n";
+                         "          thinkingFormat: qwen\n"
+                         "          sendSessionAffinityHeaders: true\n"
+                         "          supportsCacheControlOnTools: false\n"
+                         "          supportsStore: true\n"
+                         "          supportsDeveloperRole: false\n"
+                         "          supportsStrictMode: true\n"
+                         "          requiresToolResultName: false\n"
+                         "          requiresAssistantAfterToolResult: false\n"
+                         "          requiresThinkingAsText: false\n"
+                         "          requiresReasoningContentOnAssistantMessages: false\n"
+                         "          zaiToolStream: false\n"
+                         "          supportsLongCacheRetention: true\n"
+                         "          cacheControlFormat: anthropic\n"
+                         "          openRouterRouting:\n"
+                         "            only:\n"
+                         "              - provider-c\n"
+                         "          vercelGatewayRouting:\n"
+                         "            order:\n"
+                         "              - provider-d\n";
   Config config;
   std::string error;
   ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
   EXPECT_EQ(config.model, "minimax/MiniMax-M3");
+  EXPECT_EQ(config.compaction_request_shape, "isolated");
   ASSERT_EQ(config.providers.count("minimax"), 1u);
   EXPECT_EQ(config.providers["minimax"].base_url, "https://proxy.invalid/v1");
   EXPECT_EQ(config.providers["minimax"].api_key, "secret");
@@ -152,6 +195,23 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
   ASSERT_TRUE(config.providers["minimax"].supports_reasoning_effort.has_value());
   EXPECT_TRUE(*config.providers["minimax"].supports_reasoning_effort);
   EXPECT_EQ(config.providers["minimax"].thinking_format.value_or(""), "openrouter");
+  ASSERT_TRUE(config.providers["minimax"].send_session_affinity_headers.has_value());
+  EXPECT_FALSE(*config.providers["minimax"].send_session_affinity_headers);
+  ASSERT_TRUE(config.providers["minimax"].supports_cache_control_on_tools.has_value());
+  EXPECT_TRUE(*config.providers["minimax"].supports_cache_control_on_tools);
+  EXPECT_FALSE(config.providers["minimax"].supports_store.value());
+  EXPECT_TRUE(config.providers["minimax"].supports_developer_role.value());
+  EXPECT_FALSE(config.providers["minimax"].supports_strict_mode.value());
+  EXPECT_TRUE(config.providers["minimax"].requires_tool_result_name.value());
+  EXPECT_TRUE(config.providers["minimax"].requires_assistant_after_tool_result.value());
+  EXPECT_TRUE(config.providers["minimax"].requires_thinking_as_text.value());
+  EXPECT_TRUE(config.providers["minimax"].requires_reasoning_content_on_assistant_messages.value());
+  EXPECT_TRUE(config.providers["minimax"].zai_tool_stream.value());
+  EXPECT_FALSE(config.providers["minimax"].supports_long_cache_retention.value());
+  EXPECT_EQ(config.providers["minimax"].cache_control_format.value_or(""), "anthropic");
+  EXPECT_EQ(config.providers["minimax"].openrouter_routing.value()["allow_fallbacks"], false);
+  EXPECT_EQ(config.providers["minimax"].vercel_gateway_routing.value()["only"][0], "provider-b");
+  EXPECT_EQ(config.providers["minimax"].thinking_level_map["low"].value_or(""), "PROVIDER_LOW");
   const auto model = config.providers["minimax"].models.find("MiniMax-M3");
   ASSERT_NE(model, config.providers["minimax"].models.end());
   ASSERT_TRUE(model->second.reasoning.has_value());
@@ -162,7 +222,24 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
   EXPECT_TRUE(*model->second.compat.supports_usage_in_streaming);
   ASSERT_TRUE(model->second.compat.supports_reasoning_effort.has_value());
   EXPECT_FALSE(*model->second.compat.supports_reasoning_effort);
+  ASSERT_TRUE(model->second.compat.send_session_affinity_headers.has_value());
+  EXPECT_TRUE(*model->second.compat.send_session_affinity_headers);
+  ASSERT_TRUE(model->second.compat.supports_cache_control_on_tools.has_value());
+  EXPECT_FALSE(*model->second.compat.supports_cache_control_on_tools);
+  EXPECT_TRUE(model->second.compat.supports_store.value());
+  EXPECT_FALSE(model->second.compat.supports_developer_role.value());
+  EXPECT_TRUE(model->second.compat.supports_strict_mode.value());
+  EXPECT_FALSE(model->second.compat.requires_tool_result_name.value());
+  EXPECT_FALSE(model->second.compat.requires_assistant_after_tool_result.value());
+  EXPECT_FALSE(model->second.compat.requires_thinking_as_text.value());
+  EXPECT_FALSE(model->second.compat.requires_reasoning_content_on_assistant_messages.value());
+  EXPECT_FALSE(model->second.compat.zai_tool_stream.value());
+  EXPECT_TRUE(model->second.compat.supports_long_cache_retention.value());
+  EXPECT_EQ(model->second.compat.cache_control_format.value_or(""), "anthropic");
+  EXPECT_EQ(model->second.compat.openrouter_routing.value()["only"][0], "provider-c");
+  EXPECT_EQ(model->second.compat.vercel_gateway_routing.value()["order"][0], "provider-d");
   EXPECT_EQ(model->second.thinking_level_map.at("high").value_or(""), "HIGH");
+  EXPECT_EQ(model->second.thinking_level_map.at("low").value_or(""), "PROVIDER_LOW");
   ASSERT_TRUE(model->second.thinking_level_map.count("off"));
   EXPECT_FALSE(model->second.thinking_level_map.at("off").has_value());
   // Built-in providers stay available.
@@ -182,6 +259,7 @@ TEST_F(ConfigTest, MissingDefaultConfigIsNotAnError) {
   ASSERT_TRUE(LoadConfig(root_, std::nullopt, config, error)) << error;
   EXPECT_EQ(config.model, "minimax/MiniMax-M3.1-Flash");
   EXPECT_EQ(config.permission, protocol::PermissionMode::kSmart);
+  EXPECT_EQ(config.compaction_request_shape, "shared_prefix");
 }
 
 TEST_F(ConfigTest, ResolvesDataDirFromEnvironment) {
@@ -284,15 +362,44 @@ TEST(ModelResolverTest, PerModelCompatOverridesProviderCompat) {
   config.providers["minimax"].supports_usage_in_streaming = false;
   config.providers["minimax"].supports_reasoning_effort = false;
   config.providers["minimax"].thinking_format = "openrouter";
-  ModelConfigOverrides& override =
+  config.providers["minimax"].send_session_affinity_headers = false;
+  config.providers["minimax"].supports_cache_control_on_tools = true;
+  config.providers["minimax"].supports_store = false;
+  config.providers["minimax"].supports_developer_role = true;
+  config.providers["minimax"].supports_strict_mode = false;
+  config.providers["minimax"].requires_tool_result_name = true;
+  config.providers["minimax"].requires_assistant_after_tool_result = true;
+  config.providers["minimax"].requires_thinking_as_text = true;
+  config.providers["minimax"].requires_reasoning_content_on_assistant_messages = true;
+  config.providers["minimax"].zai_tool_stream = true;
+  config.providers["minimax"].supports_long_cache_retention = false;
+  config.providers["minimax"].cache_control_format = "anthropic";
+  config.providers["minimax"].openrouter_routing = nlohmann::json{{"only", {"a"}}};
+  config.providers["minimax"].vercel_gateway_routing = nlohmann::json{{"order", {"x"}}};
+  config.providers["minimax"].thinking_level_map["low"] = "PROVIDER_LOW";
+  ModelConfigOverrides& model_override =
       config.providers["minimax"].models["MiniMax-M3.1-Flash"];
-  override.reasoning = false;
-  override.compat.max_tokens_field = "max_completion_tokens";
-  override.compat.supports_usage_in_streaming = true;
-  override.compat.supports_reasoning_effort = true;
-  override.compat.thinking_format = "qwen";
-  override.thinking_level_map["high"] = "HIGH";
-  override.thinking_level_map["off"] = std::nullopt;
+  model_override.reasoning = false;
+  model_override.compat.max_tokens_field = "max_completion_tokens";
+  model_override.compat.supports_usage_in_streaming = true;
+  model_override.compat.supports_reasoning_effort = true;
+  model_override.compat.thinking_format = "qwen";
+  model_override.compat.send_session_affinity_headers = true;
+  model_override.compat.supports_cache_control_on_tools = false;
+  model_override.compat.supports_store = true;
+  model_override.compat.supports_developer_role = false;
+  model_override.compat.supports_strict_mode = true;
+  model_override.compat.requires_tool_result_name = false;
+  model_override.compat.requires_assistant_after_tool_result = false;
+  model_override.compat.requires_thinking_as_text = false;
+  model_override.compat.requires_reasoning_content_on_assistant_messages = false;
+  model_override.compat.zai_tool_stream = false;
+  model_override.compat.supports_long_cache_retention = true;
+  model_override.compat.cache_control_format = "anthropic";
+  model_override.compat.openrouter_routing = nlohmann::json{{"order", {"b"}}};
+  model_override.compat.vercel_gateway_routing = nlohmann::json{{"only", {"y"}}};
+  model_override.thinking_level_map["high"] = "HIGH";
+  model_override.thinking_level_map["off"] = std::nullopt;
 
   agent_runtime::ModelReference reference{"minimax", "MiniMax-M3.1-Flash", ""};
   agent_runtime::ModelResolution resolution;
@@ -305,6 +412,10 @@ TEST(ModelResolverTest, PerModelCompatOverridesProviderCompat) {
   ASSERT_TRUE(resolution.model.supports_reasoning_effort.has_value());
   EXPECT_TRUE(*resolution.model.supports_reasoning_effort);
   EXPECT_EQ(resolution.model.thinking_format.value_or(""), "qwen");
+  ASSERT_TRUE(resolution.model.send_session_affinity_headers.has_value());
+  EXPECT_TRUE(*resolution.model.send_session_affinity_headers);
+  ASSERT_TRUE(resolution.model.supports_cache_control_on_tools.has_value());
+  EXPECT_FALSE(*resolution.model.supports_cache_control_on_tools);
   EXPECT_EQ(resolution.model.thinking_level_map.at("high").value_or(""), "HIGH");
   ASSERT_TRUE(resolution.model.thinking_level_map.count("off"));
   EXPECT_FALSE(resolution.model.thinking_level_map.at("off").has_value());

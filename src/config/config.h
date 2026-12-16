@@ -11,6 +11,8 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "protocol/runtime.h"
 
 namespace mcode::config {
@@ -21,6 +23,20 @@ struct OpenAICompatOverrides {
   std::optional<bool> supports_usage_in_streaming;
   std::optional<bool> supports_reasoning_effort;
   std::optional<std::string> thinking_format;
+  std::optional<bool> send_session_affinity_headers;
+  std::optional<bool> supports_cache_control_on_tools;
+  std::optional<bool> supports_store;
+  std::optional<bool> supports_developer_role;
+  std::optional<bool> supports_strict_mode;
+  std::optional<bool> requires_tool_result_name;
+  std::optional<bool> requires_assistant_after_tool_result;
+  std::optional<bool> requires_thinking_as_text;
+  std::optional<bool> requires_reasoning_content_on_assistant_messages;
+  std::optional<bool> zai_tool_stream;
+  std::optional<bool> supports_long_cache_retention;
+  std::optional<std::string> cache_control_format;
+  std::optional<nlohmann::json> openrouter_routing;
+  std::optional<nlohmann::json> vercel_gateway_routing;
 };
 
 struct ModelConfigOverrides {
@@ -29,13 +45,32 @@ struct ModelConfigOverrides {
   std::map<std::string, std::optional<std::string>> thinking_level_map;
 };
 
-struct ProviderConfig : OpenAICompatOverrides {
+struct ProviderConfig {
   std::string id;
   std::string api = "openai-completions";
   std::string base_url;
   std::string api_key;
   std::string api_key_env;
-  // Direct inherited compat fields remain available for existing callers.
+  // Keep provider compat fields direct for existing callers and aggregate use.
+  std::optional<std::string> max_tokens_field;
+  std::optional<bool> supports_usage_in_streaming;
+  std::optional<bool> supports_reasoning_effort;
+  std::optional<std::string> thinking_format;
+  std::optional<bool> send_session_affinity_headers;
+  std::optional<bool> supports_cache_control_on_tools;
+  std::optional<bool> supports_store;
+  std::optional<bool> supports_developer_role;
+  std::optional<bool> supports_strict_mode;
+  std::optional<bool> requires_tool_result_name;
+  std::optional<bool> requires_assistant_after_tool_result;
+  std::optional<bool> requires_thinking_as_text;
+  std::optional<bool> requires_reasoning_content_on_assistant_messages;
+  std::optional<bool> zai_tool_stream;
+  std::optional<bool> supports_long_cache_retention;
+  std::optional<std::string> cache_control_format;
+  std::optional<nlohmann::json> openrouter_routing;
+  std::optional<nlohmann::json> vercel_gateway_routing;
+  std::map<std::string, std::optional<std::string>> thinking_level_map;
   std::map<std::string, ModelConfigOverrides> models;
 };
 
@@ -58,6 +93,8 @@ struct McpServerConfig {
 
 struct Config {
   std::string model;  // "provider/model"
+  // The checkpoint request shape; the reference default is shared_prefix.
+  std::string compaction_request_shape = "shared_prefix";
   protocol::PermissionMode permission = protocol::PermissionMode::kSmart;
   std::map<std::string, ProviderConfig> providers;
   std::vector<HookConfig> hooks;

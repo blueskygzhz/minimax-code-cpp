@@ -27,7 +27,8 @@ bool IsThinkingFormat(const std::string& value) {
   return std::find(formats.begin(), formats.end(), value) != formats.end();
 }
 
-void ApplyCompat(const json& value, OpenAICompatOverrides& compat) {
+template <typename Compat>
+void ApplyCompat(const json& value, Compat& compat) {
   if (!value.is_object()) return;
   if (value.contains("maxTokensField") && value["maxTokensField"].is_string()) {
     const std::string field = value["maxTokensField"].get<std::string>();
@@ -47,6 +48,51 @@ void ApplyCompat(const json& value, OpenAICompatOverrides& compat) {
     const std::string format = value["thinkingFormat"].get<std::string>();
     if (IsThinkingFormat(format)) compat.thinking_format = format;
   }
+  if (value.contains("sendSessionAffinityHeaders") &&
+      value["sendSessionAffinityHeaders"].is_boolean()) {
+    compat.send_session_affinity_headers =
+        value["sendSessionAffinityHeaders"].get<bool>();
+  }
+  if (value.contains("supportsCacheControlOnTools") &&
+      value["supportsCacheControlOnTools"].is_boolean()) {
+    compat.supports_cache_control_on_tools =
+        value["supportsCacheControlOnTools"].get<bool>();
+  }
+  const auto apply_bool = [&](const char* key, std::optional<bool>& field) {
+    if (value.contains(key) && value[key].is_boolean()) field = value[key].get<bool>();
+  };
+  apply_bool("supportsStore", compat.supports_store);
+  apply_bool("supportsDeveloperRole", compat.supports_developer_role);
+  apply_bool("supportsStrictMode", compat.supports_strict_mode);
+  apply_bool("requiresToolResultName", compat.requires_tool_result_name);
+  apply_bool("requiresAssistantAfterToolResult", compat.requires_assistant_after_tool_result);
+  apply_bool("requiresThinkingAsText", compat.requires_thinking_as_text);
+  apply_bool("requiresReasoningContentOnAssistantMessages",
+             compat.requires_reasoning_content_on_assistant_messages);
+  apply_bool("zaiToolStream", compat.zai_tool_stream);
+  apply_bool("supportsLongCacheRetention", compat.supports_long_cache_retention);
+  if (value.contains("cacheControlFormat") && value["cacheControlFormat"].is_string()) {
+    const std::string format = value["cacheControlFormat"].get<std::string>();
+    if (format == "anthropic") compat.cache_control_format = format;
+  }
+  if (value.contains("openRouterRouting") && value["openRouterRouting"].is_object()) {
+    compat.openrouter_routing = value["openRouterRouting"];
+  }
+  if (value.contains("vercelGatewayRouting") && value["vercelGatewayRouting"].is_object()) {
+    compat.vercel_gateway_routing = value["vercelGatewayRouting"];
+  }
+}
+
+void ApplyThinkingLevelMap(const json& value,
+                           std::map<std::string, std::optional<std::string>>& map) {
+  if (!value.is_object()) return;
+  for (auto it = value.begin(); it != value.end(); ++it) {
+    if (it.value().is_string()) {
+      map[it.key()] = it.value().get<std::string>();
+    } else if (it.value().is_null()) {
+      map[it.key()] = std::nullopt;
+    }
+  }
 }
 
 void ApplyModelConfig(const json& value, ModelConfigOverrides& model) {
@@ -55,15 +101,8 @@ void ApplyModelConfig(const json& value, ModelConfigOverrides& model) {
     model.reasoning = value["reasoning"].get<bool>();
   }
   if (value.contains("compat")) ApplyCompat(value["compat"], model.compat);
-  if (value.contains("thinkingLevelMap") && value["thinkingLevelMap"].is_object()) {
-    model.thinking_level_map.clear();
-    for (auto it = value["thinkingLevelMap"].begin(); it != value["thinkingLevelMap"].end(); ++it) {
-      if (it.value().is_string()) {
-        model.thinking_level_map[it.key()] = it.value().get<std::string>();
-      } else if (it.value().is_null()) {
-        model.thinking_level_map[it.key()] = std::nullopt;
-      }
-    }
+  if (value.contains("thinkingLevelMap")) {
+    ApplyThinkingLevelMap(value["thinkingLevelMap"], model.thinking_level_map);
   }
 }
 
@@ -96,6 +135,9 @@ void ApplyProvider(const std::string& id, const json& value, Config& config) {
   provider.api_key_env =
       value.value("apiKeyEnv", value.value("api_key_env", provider.api_key_env));
   if (value.contains("compat")) ApplyCompat(value["compat"], provider);
+  if (value.contains("thinkingLevelMap")) {
+    ApplyThinkingLevelMap(value["thinkingLevelMap"], provider.thinking_level_map);
+  }
   if (value.contains("models") && value["models"].is_object()) {
     for (auto it = value["models"].begin(); it != value["models"].end(); ++it) {
       ApplyModelConfig(it.value(), provider.models[it.key()]);
@@ -152,6 +194,14 @@ bool ApplyDocument(const json& document, const fs::path& source, Config& config,
   config.source_path = source.string();
   if (document.contains("model") && document["model"].is_string()) {
     config.model = document["model"].get<std::string>();
+  }
+  if (document.contains("compaction") && document["compaction"].is_object()) {
+    const json& compaction = document["compaction"];
+    if (compaction.contains("requestShape") && compaction["requestShape"].is_string()) {
+      const std::string shape = compaction["requestShape"].get<std::string>();
+      config.compaction_request_shape =
+          shape == "isolated" ? "isolated" : "shared_prefix";
+    }
   }
   if (document.contains("permission")) {
     const json& permission = document["permission"];

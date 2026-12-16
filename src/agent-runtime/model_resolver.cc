@@ -72,6 +72,23 @@ bool ResolveModelConfig(const config::Config& config, const ModelReference& refe
   model.supports_usage_in_streaming = provider_config.supports_usage_in_streaming;
   model.supports_reasoning_effort = provider_config.supports_reasoning_effort;
   model.thinking_format = provider_config.thinking_format;
+  model.send_session_affinity_headers = provider_config.send_session_affinity_headers;
+  model.supports_cache_control_on_tools = provider_config.supports_cache_control_on_tools;
+  model.supports_store = provider_config.supports_store;
+  model.supports_developer_role = provider_config.supports_developer_role;
+  model.supports_strict_mode = provider_config.supports_strict_mode;
+  model.requires_tool_result_name = provider_config.requires_tool_result_name;
+  model.requires_assistant_after_tool_result =
+      provider_config.requires_assistant_after_tool_result;
+  model.requires_thinking_as_text = provider_config.requires_thinking_as_text;
+  model.requires_reasoning_content_on_assistant_messages =
+      provider_config.requires_reasoning_content_on_assistant_messages;
+  model.zai_tool_stream = provider_config.zai_tool_stream;
+  model.supports_long_cache_retention = provider_config.supports_long_cache_retention;
+  model.cache_control_format = provider_config.cache_control_format;
+  model.openrouter_routing = provider_config.openrouter_routing;
+  model.vercel_gateway_routing = provider_config.vercel_gateway_routing;
+  model.thinking_level_map = provider_config.thinking_level_map;
 
   const auto model_config = provider_config.models.find(reference.model_id);
   if (model_config != provider_config.models.end()) {
@@ -89,7 +106,49 @@ bool ResolveModelConfig(const config::Config& config, const ModelReference& refe
     if (overrides.compat.thinking_format) {
       model.thinking_format = overrides.compat.thinking_format;
     }
-    model.thinking_level_map = overrides.thinking_level_map;
+    if (overrides.compat.send_session_affinity_headers) {
+      model.send_session_affinity_headers = overrides.compat.send_session_affinity_headers;
+    }
+    if (overrides.compat.supports_cache_control_on_tools) {
+      model.supports_cache_control_on_tools = overrides.compat.supports_cache_control_on_tools;
+    }
+    if (overrides.compat.supports_store) model.supports_store = overrides.compat.supports_store;
+    if (overrides.compat.supports_developer_role) {
+      model.supports_developer_role = overrides.compat.supports_developer_role;
+    }
+    if (overrides.compat.supports_strict_mode) {
+      model.supports_strict_mode = overrides.compat.supports_strict_mode;
+    }
+    if (overrides.compat.requires_tool_result_name) {
+      model.requires_tool_result_name = overrides.compat.requires_tool_result_name;
+    }
+    if (overrides.compat.requires_assistant_after_tool_result) {
+      model.requires_assistant_after_tool_result =
+          overrides.compat.requires_assistant_after_tool_result;
+    }
+    if (overrides.compat.requires_thinking_as_text) {
+      model.requires_thinking_as_text = overrides.compat.requires_thinking_as_text;
+    }
+    if (overrides.compat.requires_reasoning_content_on_assistant_messages) {
+      model.requires_reasoning_content_on_assistant_messages =
+          overrides.compat.requires_reasoning_content_on_assistant_messages;
+    }
+    if (overrides.compat.zai_tool_stream) model.zai_tool_stream = overrides.compat.zai_tool_stream;
+    if (overrides.compat.supports_long_cache_retention) {
+      model.supports_long_cache_retention = overrides.compat.supports_long_cache_retention;
+    }
+    if (overrides.compat.cache_control_format) {
+      model.cache_control_format = overrides.compat.cache_control_format;
+    }
+    if (overrides.compat.openrouter_routing) {
+      model.openrouter_routing = overrides.compat.openrouter_routing;
+    }
+    if (overrides.compat.vercel_gateway_routing) {
+      model.vercel_gateway_routing = overrides.compat.vercel_gateway_routing;
+    }
+    for (const auto& [level, value] : overrides.thinking_level_map) {
+      model.thinking_level_map[level] = value;
+    }
   }
 
   out.provider.id = provider_config.id.empty() ? reference.provider_id : provider_config.id;

@@ -146,6 +146,7 @@ add_library(mcode_core STATIC
   src/agent-modules/goal/goal.cc
   src/agent-modules/goal/store.cc
   src/acp/json_rpc.cc
+  src/acp/client.cc
   src/acp/protocol.cc
   src/acp/server.cc
   src/tui/cli/acp_command.cc

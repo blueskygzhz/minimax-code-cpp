@@ -21,6 +21,19 @@ std::string JoinUrl(const std::string& base, const std::string& path) {
   return root + path;
 }
 
+bool SendSessionAffinityHeaders(const ModelConfig& model) {
+  const bool detected = model.provider_id == "fireworks" ||
+                        model.provider_id == "cloudflare-ai-gateway" ||
+                        model.base_url.find("gateway.ai.cloudflare.com") != std::string::npos;
+  return model.send_session_affinity_headers.value_or(detected);
+}
+
+bool SupportsCacheControlOnTools(const ModelConfig& model) {
+  return model.supports_cache_control_on_tools.value_or(model.provider_id != "fireworks");
+}
+
+json EphemeralCacheControl() { return {{"type", "ephemeral"}}; }
+
 StopReason MapStopReason(const std::string& reason, bool& is_error, std::string& error) {
   is_error = false;
   if (reason == "end_turn" || reason == "stop_sequence") return StopReason::kStop;
@@ -340,13 +353,32 @@ nlohmann::json BuildAnthropicMessagesBody(const ModelConfig& model, const Contex
       {"messages", messages},
       {"stream", true},
   };
-  if (!context.system_prompt.empty()) body["system"] = context.system_prompt;
+  const json cache_control = EphemeralCacheControl();
+  if (!context.system_prompt.empty()) {
+    body["system"] = json::array({{{"type", "text"},
+                                   {"text", context.system_prompt},
+                                   {"cache_control", cache_control}}});
+  }
+  if (!messages.empty() && messages.back().value("role", std::string()) == "user" &&
+      messages.back().contains("content") && messages.back()["content"].is_array() &&
+      !messages.back()["content"].empty()) {
+    json& last_block = body["messages"].back()["content"].back();
+    const std::string type = last_block.value("type", std::string());
+    if (type == "text" || type == "image" || type == "tool_result") {
+      last_block["cache_control"] = cache_control;
+    }
+  }
   if (!context.tools.empty()) {
     json tools = json::array();
-    for (const ToolSpec& tool : context.tools) {
-      tools.push_back({{"name", tool.name},
-                       {"description", tool.description},
-                       {"input_schema", tool.parameters}});
+    for (std::size_t i = 0; i < context.tools.size(); ++i) {
+      const ToolSpec& tool = context.tools[i];
+      json converted = {{"name", tool.name},
+                        {"description", tool.description},
+                        {"input_schema", tool.parameters}};
+      if (SupportsCacheControlOnTools(model) && i + 1 == context.tools.size()) {
+        converted["cache_control"] = cache_control;
+      }
+      tools.push_back(std::move(converted));
     }
     body["tools"] = tools;
   }
@@ -362,6 +394,9 @@ HttpRequest BuildAnthropicMessagesRequest(const ModelConfig& model, const Contex
       {"Content-Type", "application/json"},
       {"Accept", "text/event-stream"},
   };
+  if (!model.session_id.empty() && SendSessionAffinityHeaders(model)) {
+    request.headers.emplace_back("x-session-affinity", model.session_id);
+  }
   request.body = BuildAnthropicMessagesBody(model, context).dump();
   return request;
 }

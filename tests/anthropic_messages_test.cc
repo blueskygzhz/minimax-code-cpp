@@ -45,10 +45,12 @@ TEST(AnthropicMessagesBodyTest, MergesConsecutiveToolResults) {
   context.tools.push_back(ToolSpec{"read", "Read", json{{"type", "object"}}});
 
   json body = BuildAnthropicMessagesBody(TestModel(), context);
-  EXPECT_EQ(body["system"], "system text");
+  EXPECT_EQ(body["system"][0]["text"], "system text");
+  EXPECT_EQ(body["system"][0]["cache_control"]["type"], "ephemeral");
   EXPECT_EQ(body["max_tokens"], 2048);
   EXPECT_EQ(body["stream"], true);
   EXPECT_EQ(body["tools"][0]["input_schema"]["type"], "object");
+  EXPECT_EQ(body["tools"][0]["cache_control"]["type"], "ephemeral");
 
   ASSERT_EQ(body["messages"].size(), 3u);
   EXPECT_EQ(body["messages"][1]["content"][1]["type"], "tool_use");
@@ -56,6 +58,7 @@ TEST(AnthropicMessagesBodyTest, MergesConsecutiveToolResults) {
   ASSERT_EQ(results.size(), 2u);
   EXPECT_EQ(results[0]["tool_use_id"], "t1");
   EXPECT_EQ(results[1]["is_error"], true);
+  EXPECT_EQ(results[1]["cache_control"]["type"], "ephemeral");
 }
 
 TEST(AnthropicMessagesBodyTest, OmitsEmptyAssistantTurns) {
@@ -265,6 +268,19 @@ TEST(AnthropicMessagesBodyTest, RequestUsesApiKeyHeaderAndVersion) {
     }
   }
   EXPECT_TRUE(has_version);
+
+  ModelConfig model = TestModel();
+  model.provider_id = "fireworks";
+  model.session_id = "session-123";
+  request = BuildAnthropicMessagesRequest(model, context);
+  bool has_affinity = false;
+  for (const auto& header : request.headers) {
+    if (header.first == "x-session-affinity") {
+      EXPECT_EQ(header.second, "session-123");
+      has_affinity = true;
+    }
+  }
+  EXPECT_TRUE(has_affinity);
 }
 
 }  // namespace

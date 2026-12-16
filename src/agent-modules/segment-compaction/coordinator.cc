@@ -389,9 +389,13 @@ void SegmentCompactionCoordinator::StartBackground(
   // A running Turn's own records stay outside the covered range.
   const std::size_t covered_count =
       std::min(cover_before ? state.turn_start : history.size(), history.size());
+  job->input.session_id = session_id;
   job->input.covered.assign(history.begin(),
                             history.begin() + static_cast<std::ptrdiff_t>(covered_count));
   job->input.route = route;
+  if (route.shared_prefix_allowed && state.captured_snapshot) {
+    job->input.shared_snapshot = state.captured_snapshot;
+  }
   job->input.trigger = trigger;
   const SegmentCompactionTokenBudget budget =
       Budget(route, snapshot.system_prompt, snapshot.tools);
@@ -500,10 +504,13 @@ SegmentCompactionCoordinator::Generated SegmentCompactionCoordinator::Generate(
   ControlInput control;
   control.index = BuildMessageIndex(input.covered);
   control.summary_budget_tokens = input.summary_budget;
-  ar::Context request;
-  request.system_prompt = SegmentProtocol();
-  request.messages = IsolatedTranscript(input.covered);
-  request.messages.push_back(ar::UserMessage{BuildControlText(control), ar::NowMillis()});
+  const auto isolated_request = [&input, &control]() {
+    ar::Context request;
+    request.system_prompt = SegmentProtocol();
+    request.messages = IsolatedTranscript(input.covered);
+    request.messages.push_back(ar::UserMessage{BuildControlText(control), ar::NowMillis()});
+    return request;
+  };
   ar::StreamCallbacks callbacks;
   callbacks.abort = abort;
   // Match checkpointMaxOutputTokens in the reference: this rewrite is bounded by the smaller of
@@ -512,12 +519,49 @@ SegmentCompactionCoordinator::Generated SegmentCompactionCoordinator::Generate(
   checkpoint_model.max_tokens = context_manager::CheckpointMaxOutputTokens(
       context_manager::Defaults().reserve_tokens, checkpoint_model.max_tokens,
       checkpoint_model.context_window);
-  const ar::AssistantMessage answer =
-      input.route.provider->Stream(checkpoint_model, request, callbacks);
-  if (answer.stop_reason == ar::StopReason::kAborted || (abort != nullptr && abort->load())) {
-    throw CheckpointFailure("aborted");
+  const bool lowers_effort = checkpoint_model.reasoning && !checkpoint_model.effort.empty() &&
+                             checkpoint_model.effort != "off" &&
+                             checkpoint_model.effort != "minimal" &&
+                             checkpoint_model.effort != "low";
+  checkpoint_model.session_id.clear();
+  if (lowers_effort) checkpoint_model.effort = "low";
+  const auto require_response = [abort](const ar::AssistantMessage& response) {
+    if (response.stop_reason == ar::StopReason::kAborted || (abort != nullptr && abort->load())) {
+      throw CheckpointFailure("aborted");
+    }
+    if (response.stop_reason == ar::StopReason::kError) {
+      throw CheckpointFailure("provider_error");
+    }
+  };
+  ar::AssistantMessage answer;
+  if (input.route.shared_prefix_allowed && input.shared_snapshot && !lowers_effort) {
+    checkpoint_model.session_id = input.session_id;
+    // This is the same request prefix captured at BeforeLlm: do not isolate or otherwise rewrite
+    // its messages, system prompt or tools; the one wrapped control message is the only addition.
+    ar::Context shared_request;
+    shared_request.system_prompt = input.shared_snapshot->system_prompt;
+    shared_request.tools = input.shared_snapshot->tools;
+    shared_request.messages = input.covered;
+    const std::int64_t timestamp = input.covered.empty()
+                                       ? 0
+                                       : std::visit([](const auto& message) {
+                                           return message.timestamp_ms;
+                                         },
+                                         input.covered.back());
+    shared_request.messages.push_back(
+        ar::UserMessage{BuildSharedPrefixControlText(control), timestamp});
+    answer = input.route.provider->Stream(checkpoint_model, shared_request, callbacks);
+    require_response(answer);
+    // A tool call says nothing about the checkpoint candidate. Retry that exact candidate once in
+    // the isolated protocol shape; provider errors, aborts and empty answers do not reach here.
+    if (HasToolCall(answer)) {
+      checkpoint_model.session_id.clear();
+      answer = input.route.provider->Stream(checkpoint_model, isolated_request(), callbacks);
+    }
+  } else {
+    answer = input.route.provider->Stream(checkpoint_model, isolated_request(), callbacks);
   }
-  if (answer.stop_reason == ar::StopReason::kError) throw CheckpointFailure("provider_error");
+  require_response(answer);
   if (HasToolCall(answer)) throw CheckpointFailure("tool_call");
   const std::string text = ar::TextOf(answer);
   if (shared::Trim(text).empty()) throw CheckpointFailure("empty");
@@ -771,8 +815,12 @@ SegmentCompactionCoordinator::MergeReadyIntoHardLine(
               history.end());
   const std::size_t base_turn_start = pending.prefix.size() + (tail_start - pending.covered_count);
   GenerateInput input;
+  input.session_id = session_id;
   input.covered.assign(base.begin(), base.begin() + static_cast<std::ptrdiff_t>(base_turn_start));
   input.route = call.route;
+  if (call.route.shared_prefix_allowed && state.captured_snapshot) {
+    input.shared_snapshot = state.captured_snapshot;
+  }
   input.trigger = "hard_line";
   input.summary_budget = budget.shares.summary;
   input.recent_budget = budget.shares.recent_turns;
@@ -839,6 +887,8 @@ std::optional<SegmentOutcome> SegmentCompactionCoordinator::BeforeLlm(const Segm
   std::unique_lock<std::mutex> lock(mutex_);
   State& state = StateOf(call.session_id);
   const Snapshot snapshot{call.context->system_prompt, call.context->tools};
+  // BeforeLlm is the captured main request snapshot used by shared-prefix checkpoint requests.
+  if (!call.recovery) state.captured_snapshot = snapshot;
   // A request that repeats no failed request follows an answered one: the resend recovered (12.1).
   if (state.resend_pending && !call.recovery) {
     state.resend_pending = false;
@@ -1323,8 +1373,12 @@ std::optional<ManualCompaction> SegmentCompactionCoordinator::CompactManual(
   const SegmentCompactionTokenBudget budget =
       Budget(call.route, snapshot.system_prompt, snapshot.tools);
   GenerateInput input;
+  input.session_id = call.session_id;
   input.covered = history;
   input.route = call.route;
+  if (call.route.shared_prefix_allowed && state.captured_snapshot) {
+    input.shared_snapshot = state.captured_snapshot;
+  }
   input.trigger = "manual";
   input.summary_budget = budget.shares.summary;
   input.recent_budget = budget.shares.recent_turns;

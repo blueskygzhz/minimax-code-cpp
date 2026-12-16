@@ -243,6 +243,7 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
   }
   ar::ModelConfig model = resolution.model;
   model.effort = request.effort;
+  model.session_id = session.session_id;
   std::unique_ptr<ar::Provider> provider = provider_factory_(model.api);
   if (!provider) {
     return finish(Failed(protocol::ExecStatus::kFailed,
@@ -277,6 +278,7 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
   call.turn_id = outcome.ids.turn_id;
   call.context = &context;
   call.route = agent_modules::segment_compaction::SegmentRoute{model, std::move(provider)};
+  call.route.shared_prefix_allowed = config_.compaction_request_shape == "shared_prefix";
   call.cancel = cancel;
 
   if (request.command == SessionCommand::kResetContext) {
@@ -421,6 +423,7 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   }
   ar::ModelConfig model = resolution.model;
   model.effort = request.effort;
+  model.session_id = session.session_id;
   if (!request.effort.empty() && !ar::ValidateEffort(resolution.spec, outcome.model_reference,
                                                      request.effort, error)) {
     return finish(Failed(protocol::ExecStatus::kFailed,
@@ -692,6 +695,7 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
       const std::shared_ptr<agent_modules::segment_compaction::SegmentCompactionCoordinator>
           coordinator = Segment(request);
       segment_route = agent_modules::segment_compaction::SegmentRoute{model, segment_provider};
+      segment_route->shared_prefix_allowed = config_.compaction_request_shape == "shared_prefix";
       context_options.segment =
           [coordinator, route = *segment_route, cancel](
               const agent_extension::BeforeLlmCallInput& input, bool recovery) {

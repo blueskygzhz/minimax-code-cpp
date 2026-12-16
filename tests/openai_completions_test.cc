@@ -99,6 +99,11 @@ TEST(OpenAICompletionsBodyTest, ExplicitCompatOverridesDetectedProviderDefaults)
   EXPECT_FALSE(body.contains("max_tokens"));
   EXPECT_EQ(body["stream_options"]["include_usage"], true);
   EXPECT_EQ(body["reasoning_effort"], "medium");
+
+  model.thinking_format = "qwen";
+  const json model_format_body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(model_format_body["enable_thinking"], true);
+  EXPECT_FALSE(model_format_body.contains("reasoning_effort"));
 }
 
 TEST(OpenAICompletionsBodyTest, MistralOmitsUnsupportedStreamingUsageByDefault) {
@@ -240,6 +245,89 @@ TEST(OpenAICompletionsBodyTest, DetectsThinkingFormatsFromProviderAndBaseUrl) {
   expect_format("ant-ling", "https://api.ant-ling.com/v1", "ant-ling");
 }
 
+TEST(OpenAICompletionsBodyTest, MatchesReferenceProviderAndUrlDetectionRules) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.provider_id = "custom";
+  model.base_url = "https://proxy.invalid/v1/api.together.ai";
+  model.effort = "high";
+  json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["max_tokens"], 1024);
+  EXPECT_EQ(body["reasoning"]["enabled"], true);
+  EXPECT_FALSE(body.contains("reasoning_effort"));
+
+  model.provider_id = "Together";
+  model.base_url = "https://proxy.invalid/v1";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["reasoning_effort"], "high");
+  EXPECT_FALSE(body.contains("reasoning"));
+
+  model.provider_id = "custom";
+  model.base_url = "https://proxy.invalid/v1/openrouter.ai";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["reasoning"]["effort"], "high");
+
+  model.base_url = "https://proxy.integrate.api.nvidia.com/v1";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["max_tokens"], 1024);
+  EXPECT_FALSE(body.contains("reasoning_effort"));
+  EXPECT_FALSE(body["store"].is_boolean());
+
+  model.base_url = "https://api.siliconflow.cn.evil/v1";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["max_completion_tokens"], 1024);
+  EXPECT_EQ(body["reasoning_effort"], "high");
+}
+
+TEST(OpenAICompletionsBodyTest, SerializesResolvedCompatibilityFields) {
+  Context context;
+  context.system_prompt = "system";
+  AssistantMessage assistant;
+  assistant.content.push_back(ThinkingBlock{"private reasoning", std::string("reasoning_content")});
+  assistant.content.push_back(TextBlock{"answer"});
+  assistant.content.push_back(ToolCallBlock{"c1", "read", json::object()});
+  context.messages.push_back(assistant);
+  context.messages.push_back(ToolResultMessage{"c1", "read", "result", false, 1});
+  context.messages.push_back(UserMessage{"continue", 2});
+  context.tools.push_back(ToolSpec{"read", "Read a file", json{{"type", "object"}}});
+
+  ModelConfig model = TestModel();
+  model.provider_id = "deepseek";
+  model.reasoning = true;
+  model.requires_tool_result_name = true;
+  model.requires_assistant_after_tool_result = true;
+  model.requires_thinking_as_text = true;
+  model.zai_tool_stream = true;
+  model.cache_control_format = "anthropic";
+  model.cache_retention = "long";
+
+  const json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["store"], false);
+  EXPECT_EQ(body["tool_stream"], true);
+  EXPECT_EQ(body["prompt_cache_retention"], "24h");
+  EXPECT_EQ(body["messages"][0]["role"], "developer");
+  EXPECT_EQ(body["messages"][0]["content"][0]["cache_control"]["ttl"], "1h");
+  EXPECT_EQ(body["messages"][1]["content"][0]["text"], "private reasoning");
+  EXPECT_EQ(body["messages"][1]["content"][1]["text"], "answer");
+  EXPECT_EQ(body["messages"][1]["reasoning_content"], "");
+  EXPECT_EQ(body["tools"][0]["function"]["strict"], false);
+  EXPECT_EQ(body["messages"][2]["name"], "read");
+  EXPECT_EQ(body["messages"][3]["content"], "I have processed the tool results.");
+  EXPECT_EQ(body["messages"][4]["role"], "user");
+}
+
+TEST(OpenAICompletionsBodyTest, AppliesConfiguredOpenRouterAndVercelRouting) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.openrouter_routing = json{{"only", json::array({"provider-a"})}};
+  model.vercel_gateway_routing = json{{"order", json::array({"provider-b"})}};
+  model.base_url = "https://ai-gateway.vercel.sh/v1";
+
+  const json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["provider"]["only"][0], "provider-a");
+  EXPECT_EQ(body["providerOptions"]["gateway"]["order"][0], "provider-b");
+}
+
 TEST(OpenAICompletionsBodyTest, RequestUsesBearerAuthAndRelativePath) {
   Context context;
   HttpRequest request = BuildOpenAICompletionsRequest(TestModel(), context);
@@ -252,6 +340,27 @@ TEST(OpenAICompletionsBodyTest, RequestUsesBearerAuthAndRelativePath) {
     }
   }
   EXPECT_TRUE(has_auth);
+}
+
+TEST(OpenAICompletionsBodyTest, AddsPromptCacheKeyAndAffinityHeadersForSharedSessions) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.base_url = "https://api.openai.com/v1";
+  model.session_id = std::string(70, 's');
+  model.send_session_affinity_headers = true;
+
+  const HttpRequest request = BuildOpenAICompletionsRequest(model, context);
+  const json body = json::parse(request.body);
+  EXPECT_EQ(body["prompt_cache_key"], std::string(64, 's'));
+  std::size_t affinity_headers = 0;
+  for (const auto& header : request.headers) {
+    if (header.first == "session_id" || header.first == "x-client-request-id" ||
+        header.first == "x-session-affinity") {
+      EXPECT_EQ(header.second, model.session_id);
+      ++affinity_headers;
+    }
+  }
+  EXPECT_EQ(affinity_headers, 3u);
 }
 
 TEST(OpenAICompletionsStreamTest, AssemblesTextThinkingToolCallsAndUsage) {

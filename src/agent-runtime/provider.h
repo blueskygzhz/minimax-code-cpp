@@ -26,6 +26,8 @@ struct ModelConfig {
   Api api = Api::kOpenAICompletions;
   std::string base_url;  // e.g. "https://api.minimax.io/v1"
   std::string api_key;
+  // Per-session identity for provider cache affinity; empty for isolated calls.
+  std::string session_id;
   std::int64_t max_tokens = 8192;
   std::int64_t context_window = 0;
   // Defaults preserve the historical request behavior for direct ModelConfig callers.
@@ -35,6 +37,23 @@ struct ModelConfig {
   std::optional<bool> supports_usage_in_streaming;
   std::optional<bool> supports_reasoning_effort;
   std::optional<std::string> thinking_format;
+  std::optional<bool> send_session_affinity_headers;
+  std::optional<bool> supports_cache_control_on_tools;
+  std::optional<bool> supports_store;
+  std::optional<bool> supports_developer_role;
+  std::optional<bool> supports_strict_mode;
+  std::optional<bool> requires_tool_result_name;
+  std::optional<bool> requires_assistant_after_tool_result;
+  std::optional<bool> requires_thinking_as_text;
+  std::optional<bool> requires_reasoning_content_on_assistant_messages;
+  std::optional<bool> zai_tool_stream;
+  std::optional<bool> supports_long_cache_retention;
+  std::optional<std::string> cache_control_format;
+  std::optional<nlohmann::json> openrouter_routing;
+  std::optional<nlohmann::json> vercel_gateway_routing;
+  // `short` matches the provider library default; direct callers can request
+  // `none` or `long` when supported by the resolved compatibility profile.
+  std::string cache_retention = "short";
   // Null map values mean that a level has no explicit wire equivalent.
   std::map<std::string, std::optional<std::string>> thinking_level_map;
 };
