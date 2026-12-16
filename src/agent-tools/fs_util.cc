@@ -1,6 +1,7 @@
 #include "agent-tools/fs_util.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <fnmatch.h>
 #include <fstream>
 #include <set>
@@ -43,6 +44,68 @@ bool MatchSegments(const std::vector<std::string>& pattern, std::size_t p,
   if (s == path.size()) return false;
   if (fnmatch(pattern[p].c_str(), path[s].c_str(), 0) != 0) return false;
   return MatchSegments(pattern, p + 1, path, s + 1);
+}
+
+bool StartsWithBytes(const std::string& text, unsigned char first, unsigned char second) {
+  return text.size() >= 2 && static_cast<unsigned char>(text[0]) == first &&
+         static_cast<unsigned char>(text[1]) == second;
+}
+
+void AppendUtf8(std::string& out, char32_t code_point) {
+  if (code_point <= 0x7f) {
+    out.push_back(static_cast<char>(code_point));
+  } else if (code_point <= 0x7ff) {
+    out.push_back(static_cast<char>(0xc0 | (code_point >> 6)));
+    out.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+  } else if (code_point <= 0xffff) {
+    out.push_back(static_cast<char>(0xe0 | (code_point >> 12)));
+    out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+  } else {
+    out.push_back(static_cast<char>(0xf0 | (code_point >> 18)));
+    out.push_back(static_cast<char>(0x80 | ((code_point >> 12) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | ((code_point >> 6) & 0x3f)));
+    out.push_back(static_cast<char>(0x80 | (code_point & 0x3f)));
+  }
+}
+
+std::optional<std::string> DecodeUtf16Le(const std::string& bytes) {
+  if ((bytes.size() - 2) % 2 != 0) return std::nullopt;
+  std::string text;
+  text.reserve(bytes.size() - 2);
+  std::size_t offset = 2;
+  const auto read_unit = [&bytes](std::size_t at) {
+    return static_cast<std::uint16_t>(static_cast<unsigned char>(bytes[at])) |
+           static_cast<std::uint16_t>(static_cast<unsigned char>(bytes[at + 1]) << 8);
+  };
+  while (offset < bytes.size()) {
+    const std::uint16_t first = read_unit(offset);
+    offset += 2;
+    char32_t code_point = first;
+    if (first >= 0xd800 && first <= 0xdbff) {
+      if (offset >= bytes.size()) return std::nullopt;
+      const std::uint16_t second = read_unit(offset);
+      if (second < 0xdc00 || second > 0xdfff) return std::nullopt;
+      offset += 2;
+      code_point = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+    } else if (first >= 0xdc00 && first <= 0xdfff) {
+      return std::nullopt;
+    }
+    AppendUtf8(text, code_point);
+  }
+  return text;
+}
+
+bool IsObviousBinaryText(const std::string& text) {
+  std::size_t control_chars = 0;
+  for (unsigned char byte : text) {
+    if (byte == 0) return true;
+    // Allow horizontal tab and line endings; high bytes are UTF-8 data.
+    if ((byte < 0x20 && byte != '\t' && byte != '\n' && byte != '\r') || byte == 0x7f) {
+      ++control_chars;
+    }
+  }
+  return !text.empty() && static_cast<double>(control_chars) / text.size() > 0.3;
 }
 
 }  // namespace
@@ -122,6 +185,23 @@ std::optional<std::string> ReadFileBytes(const fs::path& path) {
   std::ostringstream buffer;
   buffer << in.rdbuf();
   return buffer.str();
+}
+
+std::optional<std::string> DecodeReadText(const std::string& bytes) {
+  if (StartsWithBytes(bytes, 0xfe, 0xff)) return std::nullopt;  // UTF-16BE
+
+  std::string text;
+  if (StartsWithBytes(bytes, 0xff, 0xfe)) {
+    std::optional<std::string> decoded = DecodeUtf16Le(bytes);
+    if (!decoded) return std::nullopt;
+    text = *decoded;
+  } else {
+    text = bytes;
+    if (text.compare(0, 3, "\xef\xbb\xbf", 3) == 0) text.erase(0, 3);
+  }
+
+  if (IsObviousBinaryText(text)) return std::nullopt;
+  return text;
 }
 
 bool GlobMatch(const std::string& pattern, const std::string& relative_path) {

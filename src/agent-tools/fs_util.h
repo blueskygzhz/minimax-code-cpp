@@ -46,6 +46,10 @@ ReadFileKind GetReadFileKind(const std::filesystem::path& path);
 
 std::optional<std::string> ReadFileBytes(const std::filesystem::path& path);
 
+// Decodes UTF-8 (stripping a leading BOM) or BOM-marked UTF-16LE text to UTF-8.
+// Returns nullopt for UTF-16BE, malformed UTF-16LE, or obvious binary/control data.
+std::optional<std::string> DecodeReadText(const std::string& bytes);
+
 // Glob match with '*', '?', '[...]' and '**'. Patterns without '/' match the
 // file name at any depth (ripgrep --glob semantics).
 bool GlobMatch(const std::string& pattern, const std::string& relative_path);

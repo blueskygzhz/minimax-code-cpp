@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "config/data_dir.h"
@@ -29,6 +30,22 @@ bool ReadFile(const fs::path& path, std::string& out, std::string& error) {
   std::ostringstream buffer;
   buffer << in.rdbuf();
   out = buffer.str();
+  return true;
+}
+
+bool ParsePositiveInteger(const std::string& text, int& out) {
+  const std::string value = shared::Trim(text);
+  if (value.empty()) return false;
+
+  int parsed = 0;
+  for (char c : value) {
+    if (c < '0' || c > '9') return false;
+    const int digit = c - '0';
+    if (parsed > (std::numeric_limits<int>::max() - digit) / 10) return false;
+    parsed = parsed * 10 + digit;
+  }
+  if (parsed < 1) return false;
+  out = parsed;
   return true;
 }
 
@@ -188,6 +205,46 @@ bool ResolveInvocation(const RawExecOptions& raw, const std::string& stdin_text,
     }
   }
 
+  // --- workspace ------------------------------------------------------------
+  std::error_code ec;
+  fs::path workspace;
+  if (raw.cwd) {
+    std::string cwd = shared::Trim(*raw.cwd);
+    if (cwd.empty()) {
+      error = InvocationError("Path value cannot be empty.");
+      return false;
+    }
+    if (cwd == "~" || shared::StartsWith(cwd, "~/") || shared::StartsWith(cwd, "~\\")) {
+      if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+        workspace = cwd == "~" ? fs::path(home) : fs::path(home) / cwd.substr(2);
+      } else {
+        workspace = fs::path(cwd);
+      }
+    } else {
+      workspace = fs::path(cwd);
+    }
+  } else {
+    workspace = fs::current_path(ec);
+  }
+  if (ec) {
+    error = InvocationError("--cwd is invalid: " + ec.message());
+    return false;
+  }
+  out.workspace = fs::canonical(workspace, ec);
+  if (ec) {
+    error = InvocationError("--cwd is invalid: " + ec.message());
+    return false;
+  }
+  const fs::file_status workspace_status = fs::status(out.workspace, ec);
+  if (ec) {
+    error = InvocationError("--cwd is invalid: " + ec.message());
+    return false;
+  }
+  if (!fs::is_directory(workspace_status)) {
+    error = InvocationError("--cwd must reference a directory.");
+    return false;
+  }
+
   // --- prompt ---------------------------------------------------------------
   if (raw.prompt_words.size() > 1) {
     error = InvocationError("too many arguments: quote the prompt as one argument.");
@@ -225,16 +282,6 @@ bool ResolveInvocation(const RawExecOptions& raw, const std::string& stdin_text,
     error = InvocationError("A prompt, --input -, or at least one --file is required.");
     return false;
   }
-
-  // --- workspace ------------------------------------------------------------
-  std::error_code ec;
-  fs::path workspace = raw.cwd ? fs::path(*raw.cwd) : fs::current_path(ec);
-  if (ec) {
-    error = InvocationError("cannot determine the working directory: " + ec.message());
-    return false;
-  }
-  out.workspace = fs::weakly_canonical(workspace, ec);
-  if (ec) out.workspace = workspace.lexically_normal();
 
   // --- enums ----------------------------------------------------------------
   if (!protocol::ParsePermissionMode(raw.permission, out.permission)) {
@@ -275,8 +322,8 @@ bool ResolveInvocation(const RawExecOptions& raw, const std::string& stdin_text,
     out.timeout_ms = timeout_ms;
   }
   if (raw.max_steps) {
-    const int steps = std::atoi(raw.max_steps->c_str());
-    if (steps <= 0) {
+    int steps = 0;
+    if (!ParsePositiveInteger(*raw.max_steps, steps)) {
       error = InvocationError("--max-steps must be a positive integer.");
       return false;
     }

@@ -643,6 +643,7 @@ TEST_F(TurnServiceTest, CompactionPersistsTheReplacedHistoryAndTheAnswer) {
   // The pre-image is archived as compactions/<id>.json with its records, semantic
   // revision and marker; compactions/generation.json is the marker of generation 1.
   int archive_files = 0;
+  fs::path archive_file;
   std::error_code ec;
   for (const auto& entry : fs::recursive_directory_iterator(root_ / "data", ec)) {
     if (entry.path().parent_path().filename() != "compactions") continue;
@@ -654,8 +655,12 @@ TEST_F(TurnServiceTest, CompactionPersistsTheReplacedHistoryAndTheAnswer) {
       EXPECT_NE(text.find("\"parentSnapshot\":{"), std::string::npos);
       continue;
     }
-    if (entry.path().extension() != ".json") continue;
+    if (entry.path().extension() != ".json" ||
+        entry.path().filename().string().rfind("env-", 0) == 0) {
+      continue;
+    }
     ++archive_files;
+    archive_file = entry.path();
     std::ifstream in(entry.path());
     const std::string text((std::istreambuf_iterator<char>(in)),
                            std::istreambuf_iterator<char>());
@@ -664,14 +669,30 @@ TEST_F(TurnServiceTest, CompactionPersistsTheReplacedHistoryAndTheAnswer) {
     EXPECT_NE(text.find("\"compactedMessages\":"), std::string::npos);
     EXPECT_NE(text.find("\"revision\":\"sha256:"), std::string::npos);
   }
-  EXPECT_EQ(archive_files, 1);
+  ASSERT_EQ(archive_files, 1);
+  const std::string archive_id = archive_file.stem().string();
+  std::ifstream archive_in(archive_file);
+  const std::string archive_text((std::istreambuf_iterator<char>(archive_in)),
+                                 std::istreambuf_iterator<char>());
+  EXPECT_NE(archive_text.find("\"compactionId\":\"" + archive_id + "\""),
+            std::string::npos);
+  const fs::path session_dir = store_->PathsFor(seeded).dir;
+  const fs::path frozen_report = archive_file.parent_path() / ("env-" + archive_id + ".json");
+  EXPECT_FALSE(fs::exists(session_dir / "llm-call.json"));
+  ASSERT_TRUE(fs::exists(frozen_report));
+  EXPECT_NE(frozen_report, archive_file);
+  std::ifstream report_in(frozen_report);
+  const std::string report_text((std::istreambuf_iterator<char>(report_in)),
+                                std::istreambuf_iterator<char>());
+  EXPECT_NE(report_text.find("\"systemPrompt\":"), std::string::npos);
   EXPECT_EQ(store_->ActiveGeneration(seeded), 1);
   std::string lineage_error;
   EXPECT_TRUE(store_->VerifyLineage(seeded, lineage_error)) << lineage_error;
   // A changed archived record no longer matches the revision its successor names.
   for (const auto& entry : fs::recursive_directory_iterator(root_ / "data", ec)) {
     if (entry.path().parent_path().filename() != "compactions" || entry.path().extension() != ".json" ||
-        entry.path().filename() == "generation.json") {
+        entry.path().filename() == "generation.json" ||
+        entry.path().filename().string().rfind("env-", 0) == 0) {
       continue;
     }
     std::string text;

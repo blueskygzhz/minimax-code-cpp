@@ -79,6 +79,26 @@ RunOutcome Failed(protocol::ExecStatus status, shared::Error error) {
   return outcome;
 }
 
+void FreezeCompactionReport(session_report::LlmCallReportStore& reports,
+                            const std::string& session_id, const std::string& compaction_id,
+                            const std::function<void(const std::string&)>& on_warning) {
+  std::string error;
+  std::string diagnostic;
+  try {
+    if (reports.FreezeCompletedCompaction(compaction_id, error)) return;
+    diagnostic = error.empty() ? "freeze_completed_compaction_failed" : error;
+  } catch (const std::exception& exception) {
+    diagnostic = exception.what();
+  } catch (...) {
+    diagnostic = "unknown_error";
+  }
+  if (!on_warning) return;
+  try {
+    on_warning("session " + session_id + ": session_llm_call_evidence_failed:" + diagnostic);
+  } catch (...) {
+  }
+}
+
 protocol::ExecStatus StatusFor(const ac::TurnResult& turn) {
   switch (turn.status) {
     case ac::TurnStatus::kSucceeded:
@@ -321,6 +341,11 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
                          shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE", error,
                                        false}));
   }
+  const SessionPaths paths = store_.PathsFor(session);
+  session_report::LlmCallReportStore reports(paths.dir, paths.dir / "snapshots",
+                                             paths.dir / "compactions");
+  FreezeCompactionReport(reports, session.session_id, replacements.back().replacement_id,
+                         events.on_warning);
   outcome.status = protocol::ExecStatus::kSucceeded;
   return finish(outcome);
 }
@@ -540,7 +565,8 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
 
   // --- Extensions (packages/agent-extension) --------------------------------
   const app::SessionPaths paths = store_.PathsFor(session);
-  session_report::LlmCallReportStore reports(paths.dir, paths.dir / "snapshots");
+  session_report::LlmCallReportStore reports(paths.dir, paths.dir / "snapshots",
+                                             paths.dir / "compactions");
 
   // The configured output budget drives the compaction trigger; the dynamic
   // budget is resolved per model call below and never replaces it here.
@@ -560,6 +586,10 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   // Session report: the prepared-call evidence store.
   agent_extension::SessionReportExtensionOptions report_options;
   report_options.reports = &reports;
+  report_options.report_failure = [&events](const std::string& session_id,
+                                           const std::string& message) {
+    if (events.on_warning) events.on_warning("session " + session_id + ": " + message);
+  };
   host_extensions.push_back(agent_extension::SessionReportExtension(report_options));
 
   // System reminder: one aggregated block per Turn, assembled from the service.
@@ -860,6 +890,8 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
                            shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE",
                                          error, false}));
     }
+    FreezeCompactionReport(reports, session.session_id, replacements.back().replacement_id,
+                           events.on_warning);
   } else {
     for (std::size_t i = initial_messages; i < context.messages.size(); ++i) {
       const ar::Message& message = context.messages[i];
