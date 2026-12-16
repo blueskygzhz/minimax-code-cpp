@@ -44,7 +44,10 @@ class FakeHost {
       return id;
     };
     runner.run = [this](const ChildSpec& spec) { return body_(spec, CancelFlag(spec.session_id)); };
-    runner.cancel = [this](const std::string& session_id) { CancelFlag(session_id).store(true); };
+    runner.cancel = [this](const std::string& session_id) {
+      CancelFlag(session_id).store(true);
+      return true;
+    };
     runner.live_status = [](const std::string&) { return std::nullopt; };
     return runner;
   }
@@ -230,6 +233,8 @@ TEST(SubagentRuntimeTest, StopCascadesToTheTargetsDescendants) {
   EXPECT_EQ(receipt.stopped_session_ids, expected_stopped);
   EXPECT_TRUE(receipt.active_session_ids.empty());
   EXPECT_TRUE(receipt.failed_session_ids.empty());
+  ASSERT_TRUE(runtime.WaitFor(first, 5000));
+  ASSERT_TRUE(runtime.WaitFor(nested, 5000));
   EXPECT_EQ(runtime.Status(first), AgentStatus::kStopped);
   EXPECT_EQ(runtime.Status(nested), AgentStatus::kStopped);
   // The sibling was outside the subtree and keeps running.

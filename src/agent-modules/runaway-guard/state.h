@@ -7,10 +7,14 @@
 #include <string>
 
 #include "agent-modules/runaway-guard/contracts.h"
+#include "agent-modules/runaway-guard/fingerprint.h"
 
 namespace mcode::agent_modules::runaway_guard {
 
 struct State {
+  State();
+
+  Secret secret;
   int step_index = 0;
   std::string last_action_key;
   int action_streak = 0;

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <stdexcept>
 
 #include <nlohmann/json.hpp>
 
@@ -130,7 +131,18 @@ ValidCheckpoint ValidateCheckpointGeneration(const CheckpointGeneration& generat
 std::int64_t CheckpointMaxOutputTokens(std::int64_t reserve_tokens,
                                        std::int64_t model_max_output_tokens,
                                        std::int64_t context_window) {
-  const std::int64_t reserve_cap = reserve_tokens * 4 / 5;
+  constexpr std::int64_t kMaxSafeInteger = 9007199254740991LL;
+  if (reserve_tokens < 0 || reserve_tokens > kMaxSafeInteger) {
+    throw std::invalid_argument(
+        "Checkpoint prompt reserveTokens must be a non-negative safe integer.");
+  }
+  if (model_max_output_tokens < 0 || model_max_output_tokens > kMaxSafeInteger) {
+    throw std::invalid_argument(
+        "Checkpoint prompt modelMaxOutputTokens must be a non-negative safe integer.");
+  }
+  // Decompose before multiplying so the 4/5 calculation cannot overflow int64_t.
+  const std::int64_t reserve_cap =
+      (reserve_tokens / 5) * 4 + (reserve_tokens % 5) * 4 / 5;
   const std::int64_t window_share = context_window > 0 ? context_window / 8 : 0;
   return std::min(std::max(reserve_cap, window_share), model_max_output_tokens);
 }

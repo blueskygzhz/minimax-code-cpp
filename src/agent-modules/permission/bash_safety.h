@@ -10,7 +10,7 @@
 
 namespace mcode::agent_modules::permission {
 
-// Splits a command line on ; && || | and newlines, outside quotes.
+// Splits on command separators outside quotes, preserving redirection operators.
 std::vector<std::string> SplitShellCommands(const std::string& command);
 
 // Catastrophic commands a local classifier never approves unattended.

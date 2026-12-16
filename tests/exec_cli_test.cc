@@ -203,6 +203,108 @@ TEST_F(CliTest, ResolvesTheInvocationContract) {
   EXPECT_EQ(invocation.model.model_id, "MiniMax-M3");
 }
 
+TEST_F(CliTest, ParsesDurationsWithTheTypeScriptSafeIntegerSyntax) {
+  const std::vector<std::pair<std::string, std::int64_t>> valid = {
+      {"1", 1},
+      {"500ms", 500},
+      {" 30S ", 30000},
+      {"2m", 120000},
+      {"1H", 3600000},
+      {std::string(100, '0') + "1", 1},
+      {" 9007199254740991 ", 9007199254740991LL},
+      {"9007199254740s", 9007199254740000LL},
+  };
+  for (const auto& [text, expected_ms] : valid) {
+    RawExecOptions raw;
+    raw.prompt_words = {"hello"};
+    raw.timeout = text;
+    ResolvedInvocation invocation;
+    shared::Error error;
+    ASSERT_TRUE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error))
+        << text << ": " << error.message;
+    EXPECT_EQ(invocation.timeout_ms.value_or(0), expected_ms) << text;
+  }
+
+  const std::vector<std::string> invalid = {
+      "0", "0ms", "1sec", "1secs", "1min", "1mins", "1hr", "1hrs", "1 ms",
+      "1.5s", "-1s", "9007199254740992", "9007199254741s", "999999999999999999999999"};
+  for (const std::string& text : invalid) {
+    RawExecOptions raw;
+    raw.prompt_words = {"hello"};
+    raw.timeout = text;
+    ResolvedInvocation invocation;
+    shared::Error error;
+    EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error)) << text;
+    EXPECT_NE(error.message.find("--timeout"), std::string::npos) << text;
+  }
+}
+
+TEST_F(CliTest, MaxStepsRequiresACompletePositiveInteger) {
+  for (const std::string& text : {"1", " 5 ", "0007"}) {
+    RawExecOptions raw;
+    raw.prompt_words = {"hello"};
+    raw.max_steps = text;
+    ResolvedInvocation invocation;
+    shared::Error error;
+    ASSERT_TRUE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error))
+        << text << ": " << error.message;
+    EXPECT_EQ(invocation.max_steps, std::stoi(text)) << text;
+  }
+
+  const std::vector<std::string> invalid = {
+      "1abc", "1.0", "+1", "-1", "0", "2147483648", "999999999999999999999999"};
+  for (const std::string& text : invalid) {
+    RawExecOptions raw;
+    raw.prompt_words = {"hello"};
+    raw.max_steps = text;
+    ResolvedInvocation invocation;
+    shared::Error error;
+    EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error)) << text;
+    EXPECT_NE(error.message.find("--max-steps"), std::string::npos) << text;
+  }
+}
+
+TEST_F(CliTest, CwdMustResolveToAnExistingDirectory) {
+  const fs::path file = root_ / "not-a-directory";
+  {
+    std::ofstream out(file);
+    out << "file";
+  }
+
+  RawExecOptions raw;
+  raw.prompt_words = {"hello"};
+  raw.cwd = " " + root_.string() + " ";
+  ResolvedInvocation invocation;
+  shared::Error error;
+  ASSERT_TRUE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error)) << error.message;
+  EXPECT_EQ(invocation.workspace, fs::canonical(root_));
+
+  const fs::path link = root_ / "workspace-link";
+  std::error_code symlink_error;
+  fs::create_directory_symlink(root_, link, symlink_error);
+  ASSERT_FALSE(symlink_error) << symlink_error.message();
+  raw.cwd = link.string();
+  ASSERT_TRUE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error)) << error.message;
+  EXPECT_EQ(invocation.workspace, fs::canonical(root_));
+
+  raw.cwd = (root_ / "missing").string();
+  EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error));
+  EXPECT_NE(error.message.find("--cwd is invalid"), std::string::npos);
+
+  raw.prompt_words.clear();
+  EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error));
+  EXPECT_NE(error.message.find("--cwd is invalid"), std::string::npos);
+
+  raw.prompt_words = {"hello"};
+  raw.cwd = file.string();
+  EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error));
+  EXPECT_NE(error.message.find("--cwd must reference a directory"), std::string::npos);
+
+  raw.cwd = "  ";
+  EXPECT_FALSE(ResolveInvocation(raw, "", "minimax/MiniMax-M3", invocation, error));
+  EXPECT_NE(error.message.find("Path value cannot be empty"), std::string::npos);
+}
+
 TEST_F(CliTest, DefaultsToTheBuiltInProviderForABareModel) {
   RawExecOptions raw;
   raw.prompt_words = {"hi"};

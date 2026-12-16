@@ -56,8 +56,9 @@ struct Runner {
       create_session;
   // Runs the child Turn to completion. Called on the child's own thread.
   std::function<ChildOutcome(const ChildSpec& spec)> run;
-  // Signals the child's running Turn to stop; the run then settles as stopped.
-  std::function<void(const std::string& session_id)> cancel;
+  // Requests that the host abort a Session. True means the request was accepted;
+  // the Turn may take longer to settle.
+  std::function<bool(const std::string& session_id)> cancel;
   // Delivers text into a child's running Turn. Returns the Turn id it joined, or
   // an empty id when the child has no running Turn to receive it.
   std::function<std::string(const std::string& session_id, const std::string& text)> steer;

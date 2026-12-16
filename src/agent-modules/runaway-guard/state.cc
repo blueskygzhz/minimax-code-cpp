@@ -1,6 +1,10 @@
 #include "agent-modules/runaway-guard/state.h"
 
+#include "agent-modules/runaway-guard/fingerprint.h"
+
 namespace mcode::agent_modules::runaway_guard {
+
+State::State() : secret(NewSecret()) {}
 
 void State::Reset() {
   step_index = 0;

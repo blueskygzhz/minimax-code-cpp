@@ -506,8 +506,14 @@ SegmentCompactionCoordinator::Generated SegmentCompactionCoordinator::Generate(
   request.messages.push_back(ar::UserMessage{BuildControlText(control), ar::NowMillis()});
   ar::StreamCallbacks callbacks;
   callbacks.abort = abort;
+  // Match checkpointMaxOutputTokens in the reference: this rewrite is bounded by the smaller of
+  // the model's limit and the greater of 4/5 reserveTokens and 1/8 contextWindow.
+  ar::ModelConfig checkpoint_model = input.route.model;
+  checkpoint_model.max_tokens = context_manager::CheckpointMaxOutputTokens(
+      context_manager::Defaults().reserve_tokens, checkpoint_model.max_tokens,
+      checkpoint_model.context_window);
   const ar::AssistantMessage answer =
-      input.route.provider->Stream(input.route.model, request, callbacks);
+      input.route.provider->Stream(checkpoint_model, request, callbacks);
   if (answer.stop_reason == ar::StopReason::kAborted || (abort != nullptr && abort->load())) {
     throw CheckpointFailure("aborted");
   }

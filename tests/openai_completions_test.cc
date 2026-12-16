@@ -43,7 +43,8 @@ TEST(OpenAICompletionsBodyTest, ConvertsConversationAndTools) {
   json body = BuildOpenAICompletionsBody(TestModel(), context);
   EXPECT_EQ(body["model"], "MiniMax-M3.1-Flash");
   EXPECT_EQ(body["stream"], true);
-  EXPECT_EQ(body["max_tokens"], 1024);
+  EXPECT_EQ(body["max_completion_tokens"], 1024);
+  EXPECT_FALSE(body.contains("max_tokens"));
   EXPECT_EQ(body["stream_options"]["include_usage"], true);
 
   ASSERT_EQ(body["messages"].size(), 4u);
@@ -54,6 +55,189 @@ TEST(OpenAICompletionsBodyTest, ConvertsConversationAndTools) {
   EXPECT_EQ(body["messages"][2]["tool_calls"][0]["function"]["arguments"], "{\"path\":\"a.txt\"}");
   EXPECT_EQ(body["messages"][3]["role"], "tool");
   EXPECT_EQ(body["tools"][0]["function"]["name"], "read");
+}
+
+TEST(OpenAICompletionsBodyTest, SendsReasoningEffortOnlyWhenRequested) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.effort = "high";
+
+  json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["reasoning_effort"], "high");
+
+  model.effort.clear();
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_FALSE(body.contains("reasoning_effort"));
+}
+
+TEST(OpenAICompletionsBodyTest, DetectsProviderCompatibilityFromBaseUrl) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.provider_id = "custom-moonshot-proxy";
+  model.base_url = "https://api.moonshot.ai/v1";
+  model.effort = "high";
+
+  json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["max_tokens"], 1024);
+  EXPECT_FALSE(body.contains("max_completion_tokens"));
+  EXPECT_FALSE(body.contains("reasoning_effort"));
+  EXPECT_EQ(body["stream_options"]["include_usage"], true);
+}
+
+TEST(OpenAICompletionsBodyTest, ExplicitCompatOverridesDetectedProviderDefaults) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.provider_id = "mistral";
+  model.base_url = "https://api.mistral.ai/v1";
+  model.max_tokens_field = "max_completion_tokens";
+  model.supports_usage_in_streaming = true;
+  model.supports_reasoning_effort = true;
+  model.effort = "medium";
+
+  const json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["max_completion_tokens"], 1024);
+  EXPECT_FALSE(body.contains("max_tokens"));
+  EXPECT_EQ(body["stream_options"]["include_usage"], true);
+  EXPECT_EQ(body["reasoning_effort"], "medium");
+}
+
+TEST(OpenAICompletionsBodyTest, MistralOmitsUnsupportedStreamingUsageByDefault) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.provider_id = "mistral";
+  model.base_url = "https://api.mistral.ai/v1";
+
+  const json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["max_tokens"], 1024);
+  EXPECT_FALSE(body.contains("stream_options"));
+}
+
+TEST(OpenAICompletionsBodyTest, EncodesAllThinkingFormatsAndEffortMappings) {
+  Context context;
+  auto make_model = [] {
+    ModelConfig model = TestModel();
+    model.effort = "high";
+    model.thinking_level_map["high"] = "mapped-high";
+    model.supports_reasoning_effort = true;
+    return model;
+  };
+
+  ModelConfig model = make_model();
+  model.thinking_format = "openai";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["reasoning_effort"], "mapped-high");
+
+  model = make_model();
+  model.thinking_format = "openrouter";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["reasoning"]["effort"], "mapped-high");
+
+  model = make_model();
+  model.thinking_format = "together";
+  json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["reasoning"]["enabled"], true);
+  EXPECT_EQ(body["reasoning_effort"], "mapped-high");
+
+  model = make_model();
+  model.thinking_format = "deepseek";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["thinking"]["type"], "enabled");
+  EXPECT_EQ(body["reasoning_effort"], "mapped-high");
+
+  model = make_model();
+  model.thinking_format = "zai";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["thinking"]["type"], "enabled");
+
+  model = make_model();
+  model.thinking_format = "qwen";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["enable_thinking"], true);
+
+  model = make_model();
+  model.thinking_format = "qwen-chat-template";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["chat_template_kwargs"]["enable_thinking"], true);
+  EXPECT_EQ(body["chat_template_kwargs"]["preserve_thinking"], true);
+
+  model = make_model();
+  model.thinking_format = "string-thinking";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["thinking"], "mapped-high");
+
+  model = make_model();
+  model.thinking_format = "ant-ling";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["reasoning"]["effort"], "mapped-high");
+}
+
+TEST(OpenAICompletionsBodyTest, EncodesThinkingOffAndUnmappedEffortSemantics) {
+  Context context;
+  ModelConfig model = TestModel();
+  model.thinking_format = "openrouter";
+  model.thinking_level_map["off"] = "disabled";
+  json body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["reasoning"]["effort"], "disabled");
+  model.thinking_level_map["off"] = std::nullopt;
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_FALSE(body.contains("reasoning"));
+
+  model.thinking_format = "string-thinking";
+  model.thinking_level_map.erase("off");
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["thinking"], "none");
+  model.thinking_level_map["off"] = std::nullopt;
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_FALSE(body.contains("thinking"));
+
+  model.thinking_format = "openai";
+  model.supports_reasoning_effort = true;
+  model.thinking_level_map["off"] = "disabled";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["reasoning_effort"], "disabled");
+  model.thinking_level_map["off"] = std::nullopt;
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_FALSE(body.contains("reasoning_effort"));
+
+  model.thinking_format = "deepseek";
+  body = BuildOpenAICompletionsBody(model, context);
+  EXPECT_EQ(body["thinking"]["type"], "disabled");
+  EXPECT_FALSE(body.contains("reasoning_effort"));
+  model.thinking_format = "zai";
+  EXPECT_EQ(BuildOpenAICompletionsBody(model, context)["thinking"]["type"], "disabled");
+  model.thinking_format = "qwen";
+  EXPECT_FALSE(BuildOpenAICompletionsBody(model, context)["enable_thinking"]);
+  model.thinking_format = "qwen-chat-template";
+  EXPECT_FALSE(BuildOpenAICompletionsBody(model, context)["chat_template_kwargs"]["enable_thinking"]);
+  model.thinking_format = "together";
+  EXPECT_FALSE(BuildOpenAICompletionsBody(model, context)["reasoning"]["enabled"]);
+  model.thinking_format = "ant-ling";
+  EXPECT_FALSE(BuildOpenAICompletionsBody(model, context).contains("reasoning"));
+}
+
+TEST(OpenAICompletionsBodyTest, DetectsThinkingFormatsFromProviderAndBaseUrl) {
+  Context context;
+  auto expect_format = [&](const std::string& provider, const std::string& url,
+                           const std::string& format) {
+    ModelConfig model = TestModel();
+    model.provider_id = provider;
+    model.base_url = url;
+    model.effort = "high";
+    model.thinking_level_map["high"] = "HIGH";
+    const json body = BuildOpenAICompletionsBody(model, context);
+    if (format == "deepseek") {
+      EXPECT_EQ(body["thinking"]["type"], "enabled");
+      EXPECT_EQ(body["reasoning_effort"], "HIGH");
+    } else if (format == "openrouter") {
+      EXPECT_EQ(body["reasoning"]["effort"], "HIGH");
+    } else if (format == "zai") {
+      EXPECT_EQ(body["thinking"]["type"], "enabled");
+    } else if (format == "together") {
+      EXPECT_EQ(body["reasoning"]["enabled"], true);
+    } else if (format == "ant-ling") {
+      EXPECT_EQ(body["reasoning"]["effort"], "HIGH");
+    }
+  };
+
+  expect_format("custom", "https://api.deepseek.com/v1", "deepseek");
+  expect_format("openrouter", "https://openrouter.ai/api/v1", "openrouter");
+  expect_format("custom", "https://api.z.ai/api/paas/v4", "zai");
+  expect_format("together", "https://api.together.ai/v1", "together");
+  expect_format("ant-ling", "https://api.ant-ling.com/v1", "ant-ling");
 }
 
 TEST(OpenAICompletionsBodyTest, RequestUsesBearerAuthAndRelativePath) {

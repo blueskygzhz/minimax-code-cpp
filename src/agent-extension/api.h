@@ -51,6 +51,10 @@ struct StepEndEvent {
   // Arguments of each call, parallel to `tool_results`.
   std::vector<nlohmann::json> tool_arguments;
   bool aborted = false;
+  // Trusted pre-dispatch permission facts, identified by tool call ID.
+  std::vector<std::string> permission_blocked_tool_call_ids;
+  // Optional source-owned structured error codes, parallel to `tool_results`.
+  std::vector<std::string> tool_error_codes;
 };
 
 struct AfterLlmCallEvent {
@@ -165,12 +169,19 @@ struct ToolDecision {
   std::string reason;
   // An after-tool-call adapter may replace the tool result text.
   std::optional<std::string> replacement_text;
+  // Set only by the permission adapter; generic extensions do not claim this provenance.
+  bool permission_blocked = false;
 
   static ToolDecision Allow() { return {}; }
   static ToolDecision Block(std::string reason) {
     ToolDecision decision;
     decision.block = true;
     decision.reason = std::move(reason);
+    return decision;
+  }
+  static ToolDecision PermissionBlock(std::string reason) {
+    ToolDecision decision = Block(std::move(reason));
+    decision.permission_blocked = true;
     return decision;
   }
 };

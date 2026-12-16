@@ -693,6 +693,7 @@ TEST(PermissionExtensionTest, DenyBlocksAndAllowPasses) {
   bash.args = &args;
   const ToolDecision denied = set.BeforeToolCall(bash);
   EXPECT_TRUE(denied.block);
+  EXPECT_TRUE(denied.permission_blocked);
   EXPECT_EQ(denied.reason, "rule");
 
   ToolCallCtx read;
@@ -741,6 +742,167 @@ TEST(RunawayGuardExtensionTest, ThirdIdenticalStepSteersOnce) {
   EXPECT_TRUE(step("4").empty());  // one steering reminder per Turn
 }
 
+TEST(RunawayGuardExtensionTest, ErrorFamiliesUseStructuredCodesAndActionIdentity) {
+  RunawayGuardExtensionOptions options;
+  options.remind_after_occurrences = 3;
+
+  ExtensionSet probing;
+  probing.Add(RunawayGuardExtension(options));
+  const TurnCtx turn = Turn("guard-error-probe");
+  for (int index = 1; index <= 3; ++index) {
+    auto result = Result("bash", "Permission denied for path " + std::to_string(index), true);
+    result.tool_call_id = "probe-" + std::to_string(index);
+    EXPECT_TRUE(probing.StepEnd(StepEndEvent{
+        turn, {result}, {nlohmann::json{{"command", "cat file-" + std::to_string(index)}}},
+        false, {}, {"EACCES"}}).empty());
+  }
+
+  ExtensionSet repeated;
+  repeated.Add(RunawayGuardExtension(options));
+  const TurnCtx repeated_turn = Turn("guard-error-code");
+  std::vector<std::string> steering;
+  for (int index = 1; index <= 3; ++index) {
+    auto result = Result("bash", "Permission denied at attempt " + std::to_string(index), true);
+    result.tool_call_id = "same-" + std::to_string(index);
+    steering = repeated.StepEnd(StepEndEvent{
+        repeated_turn, {result}, {nlohmann::json{{"command", "cat protected.txt"}}}, false,
+        {}, {"EACCES"}});
+  }
+  ASSERT_EQ(steering.size(), 1u);
+  EXPECT_NE(steering[0].find("same tool error family"), std::string::npos);
+
+  ExtensionSet changed_code;
+  changed_code.Add(RunawayGuardExtension(options));
+  const TurnCtx changed_code_turn = Turn("guard-error-code-change");
+  for (int index = 1; index <= 3; ++index) {
+    auto result = Result("bash", "failure", true);
+    result.tool_call_id = "code-" + std::to_string(index);
+    steering = changed_code.StepEnd(StepEndEvent{
+        changed_code_turn, {result}, {nlohmann::json{{"command", "cat protected.txt"}}}, false,
+        {}, {index == 3 ? "ENOENT" : "EACCES"}});
+  }
+  ASSERT_EQ(steering.size(), 1u);
+  EXPECT_NE(steering[0].find("immediately repeated tool action"), std::string::npos);
+}
+
+TEST(RunawayGuardExtensionTest, ExpectedShellSearchNoMatchDoesNotStartErrorFamilyStreak) {
+  RunawayGuardExtensionOptions options;
+  options.remind_after_occurrences = 3;
+  ExtensionSet set;
+  set.Add(RunawayGuardExtension(options));
+  const TurnCtx turn = Turn("guard-expected-error");
+
+  for (int index = 1; index <= 3; ++index) {
+    auto result = Result("bash", "Command exited with code 1", true);
+    result.tool_call_id = "search-" + std::to_string(index);
+    const std::vector<std::string> steering = set.StepEnd(StepEndEvent{
+        turn, {result}, {nlohmann::json{{"command", "rg missing-pattern ."}}}, false,
+        {}, {"EXIT_1"}});
+    if (index < 3) {
+      EXPECT_TRUE(steering.empty());
+    } else {
+      ASSERT_EQ(steering.size(), 1u);
+      EXPECT_NE(steering[0].find("immediately repeated tool action"), std::string::npos);
+    }
+  }
+}
+
+TEST(RunawayGuardExtensionTest, DoesNotAssumeCompoundShellSearchErrorsAreExpected) {
+  RunawayGuardExtensionOptions options;
+  options.remind_after_occurrences = 3;
+  ExtensionSet set;
+  set.Add(RunawayGuardExtension(options));
+  const TurnCtx turn = Turn("guard-compound-search-error");
+  std::vector<std::string> steering;
+  for (int index = 1; index <= 3; ++index) {
+    auto result = Result("bash", "Command exited with code 1", true);
+    result.tool_call_id = "compound-" + std::to_string(index);
+    steering = set.StepEnd(StepEndEvent{
+        turn, {result}, {nlohmann::json{{"command", "rg missing-pattern . | head"}}}, false,
+        {}, {"EXIT_1"}});
+  }
+  ASSERT_EQ(steering.size(), 1u);
+  EXPECT_NE(steering[0].find("same tool error family"), std::string::npos);
+}
+
+TEST(RunawayGuardExtensionTest, PermissionBlockedCallsDoNotEnterGuardStreaks) {
+  RunawayGuardExtensionOptions options;
+  options.remind_after_occurrences = 3;
+  ExtensionSet set;
+  set.Add(RunawayGuardExtension(options));
+  const TurnCtx turn = Turn("guard-permission-blocked");
+  auto step = [&](const std::string& id, bool blocked) {
+    auto result = Result("bash", blocked ? "Permission denied" : "same error", true);
+    result.tool_call_id = id;
+    StepEndEvent event{turn, {result}, {nlohmann::json{{"command", "same command"}}}, false};
+    event.tool_error_codes = {blocked ? "" : "EACCES"};
+    if (blocked) event.permission_blocked_tool_call_ids.push_back(id);
+    return set.StepEnd(event);
+  };
+  EXPECT_TRUE(step("before-1", false).empty());
+  EXPECT_TRUE(step("before-2", false).empty());
+  EXPECT_TRUE(step("denied", true).empty());
+  EXPECT_TRUE(step("after-1", false).empty());
+  EXPECT_TRUE(step("after-2", false).empty());
+  const std::vector<std::string> steering = step("after-3", false);
+  ASSERT_EQ(steering.size(), 1u);
+  EXPECT_NE(steering[0].find("same tool error family"), std::string::npos);
+}
+
+TEST(RunawayGuardExtensionTest, FiltersOnlyPermissionBlockedCallsFromMixedSteps) {
+  RunawayGuardExtensionOptions options;
+  options.remind_after_occurrences = 3;
+  ExtensionSet set;
+  set.Add(RunawayGuardExtension(options));
+  const TurnCtx turn = Turn("guard-mixed-permission");
+
+  for (int index = 1; index <= 3; ++index) {
+    auto blocked = Result("bash", "Permission denied", true);
+    blocked.tool_call_id = "blocked-" + std::to_string(index);
+    auto executed = Result("bash", "same error", true);
+    executed.tool_call_id = "executed-" + std::to_string(index);
+    const nlohmann::json arguments{{"command", "same command"}};
+    StepEndEvent event{turn, {blocked, executed}, {arguments, arguments}, false};
+    event.permission_blocked_tool_call_ids = {blocked.tool_call_id};
+    event.tool_error_codes = {"EACCES", "EACCES"};
+    const std::vector<std::string> steering = set.StepEnd(event);
+    if (index < 3) {
+      EXPECT_TRUE(steering.empty());
+    } else {
+      ASSERT_EQ(steering.size(), 1u);
+      EXPECT_NE(steering[0].find("same tool error family"), std::string::npos);
+    }
+  }
+}
+
+TEST(RunawayGuardExtensionTest, InterleavedSessionsAndTurnEndStayIsolated) {
+  RunawayGuardExtensionOptions options;
+  options.remind_after_occurrences = 3;
+  ExtensionSet set;
+  set.Add(RunawayGuardExtension(options));
+  TurnCtx first = Turn("shared-turn-id");
+  TurnCtx second = first;
+  second.session_id = "session-2";
+  auto step = [&](const TurnCtx& turn, const std::string& id) {
+    agent_runtime::ToolResultMessage result = Result("bash", "same output");
+    result.tool_call_id = id;
+    return set.StepEnd(StepEndEvent{turn, {result},
+                                    {nlohmann::json{{"command", "ls"}}}, false});
+  };
+
+  EXPECT_TRUE(step(first, "first-1").empty());
+  EXPECT_TRUE(step(second, "second-1").empty());
+  EXPECT_TRUE(step(first, "first-2").empty());
+  EXPECT_TRUE(step(second, "second-2").empty());
+  set.TurnEnd(first);  // clearing one session must not erase the other's streak
+  EXPECT_TRUE(step(first, "first-after-clear").empty());
+  const std::vector<std::string> second_reminder = step(second, "second-3");
+  ASSERT_EQ(second_reminder.size(), 1u);
+  EXPECT_NE(second_reminder[0].find("[runaway guard]"), std::string::npos);
+  EXPECT_TRUE(step(first, "first-2").empty());
+  EXPECT_EQ(step(first, "first-3").size(), 1u);
+}
+
 TEST(SystemReminderExtensionTest, ProviderEmitsTheServiceBlock) {
   agent_modules::system_reminder::Registry registry;
   registry.Append("workspace", agent_modules::system_reminder::WorkspaceProvider());
@@ -780,6 +942,33 @@ TEST(SessionReportExtensionTest, PreparedCallIsWrittenAsTheCurrentEnvelope) {
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   EXPECT_NE(text.find("\"systemPrompt\": \"identity\""), std::string::npos);
   EXPECT_NE(text.find("\"model\": \"MiniMax-M3.1-Flash\""), std::string::npos);
+  fs::remove_all(root);
+}
+
+TEST(SessionReportExtensionTest, FailedWriteIsReportedWithoutInterruptingPreparedCall) {
+  const fs::path root =
+      fs::temp_directory_path() / ("mcode-ext-report-failure-" + std::to_string(getpid()));
+  fs::remove_all(root);
+  agent_modules::session_report::LlmCallReportStore store(root, root / "snapshots", 1);
+  std::vector<std::string> failures;
+  SessionReportExtensionOptions options;
+  options.reports = &store;
+  options.report_failure = [&failures](const std::string& session_id,
+                                       const std::string& message) {
+    failures.push_back(session_id + ":" + message);
+  };
+  ExtensionSet set;
+  set.Add(SessionReportExtension(std::move(options)));
+  LlmCallPrepared prepared;
+  prepared.turn = Turn();
+  prepared.system_prompt = "identity";
+  prepared.model_id = "MiniMax-M3.1-Flash";
+  prepared.provider_id = "minimax";
+  prepared.api = "openai-completions";
+  EXPECT_NO_THROW(set.OnLlmCallPrepared(prepared));
+  ASSERT_EQ(failures.size(), 1u);
+  EXPECT_EQ(failures[0].rfind("session-1:session_llm_call_evidence_failed:", 0), 0u);
+  EXPECT_FALSE(fs::exists(root / "llm-call.json"));
   fs::remove_all(root);
 }
 

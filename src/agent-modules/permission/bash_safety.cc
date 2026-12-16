@@ -1,7 +1,10 @@
 #include "agent-modules/permission/bash_safety.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <set>
+#include <utility>
 
 #include "shared/strings.h"
 
@@ -19,6 +22,58 @@ std::string TrimQuotes(const std::string& value) {
   return out;
 }
 
+std::vector<std::string> ShellWords(const std::string& command) {
+  std::vector<std::string> words;
+  std::string current;
+  bool in_single = false;
+  bool in_double = false;
+  bool escaped = false;
+  bool active = false;
+  for (const char c : command) {
+    if (escaped) {
+      current.push_back(c);
+      escaped = false;
+      active = true;
+      continue;
+    }
+    if (c == '\\' && !in_single) {
+      escaped = true;
+      active = true;
+      continue;
+    }
+    if (c == '\'' && !in_double) {
+      in_single = !in_single;
+      active = true;
+      continue;
+    }
+    if (c == '"' && !in_single) {
+      in_double = !in_double;
+      active = true;
+      continue;
+    }
+    if (IsBlank(c) && !in_single && !in_double) {
+      if (active) {
+        words.push_back(std::move(current));
+        current.clear();
+        active = false;
+      }
+      continue;
+    }
+    current.push_back(c);
+    active = true;
+  }
+  if (escaped) current.push_back('\\');
+  if (active) words.push_back(std::move(current));
+  return words;
+}
+
+std::string ExecutableName(const std::string& word) {
+  const std::size_t slash = word.find_last_of('/');
+  return slash == std::string::npos ? word : word.substr(slash + 1);
+}
+
+bool HasWrappedFindDelete(const std::string& command, std::size_t depth);
+
 }  // namespace
 
 std::vector<std::string> SplitShellCommands(const std::string& command) {
@@ -34,11 +89,16 @@ std::vector<std::string> SplitShellCommands(const std::string& command) {
       current.push_back(c);
       continue;
     }
+    const bool doubled_separator =
+        (c == '|' || c == '&') && i + 1 < command.size() && command[i + 1] == c;
+    const bool redirection_ampersand =
+        c == '&' && ((i > 0 && command[i - 1] == '>') ||
+                     (i + 1 < command.size() && command[i + 1] == '>'));
     if (c == ';' || c == '\n' || c == '|' ||
-        (c == '&' && i + 1 < command.size() && command[i + 1] == '&')) {
+        (c == '&' && (doubled_separator || !redirection_ampersand))) {
       parts.push_back(shared::Trim(current));
       current.clear();
-      if ((c == '|' || c == '&') && i + 1 < command.size() && command[i + 1] == c) ++i;
+      if (doubled_separator) ++i;
       continue;
     }
     current.push_back(c);
@@ -50,6 +110,140 @@ std::vector<std::string> SplitShellCommands(const std::string& command) {
   }
   return out;
 }
+
+namespace {
+
+bool IsFindDeletePart(const std::string& part, std::size_t depth) {
+  if (depth > 4) return false;
+  const std::vector<std::string> words = ShellWords(part);
+  std::size_t i = 0;
+  while (i < words.size() && words[i].find('=') != std::string::npos &&
+         words[i][0] != '-' && words[i].find('/') == std::string::npos) {
+    ++i;
+  }
+
+  for (std::size_t wrappers = 0; wrappers < 8 && i < words.size(); ++wrappers) {
+    const std::string executable = ExecutableName(words[i]);
+    if (executable == "env") {
+      ++i;
+      while (i < words.size()) {
+        const std::string& option = words[i];
+        if (option == "--") {
+          ++i;
+          break;
+        }
+        if (option == "-i" || option == "--ignore-environment" ||
+            option == "-0" || option == "--null" || option == "-v" ||
+            option == "--debug") {
+          ++i;
+          continue;
+        }
+        if (option == "-u" || option == "--unset" || option == "-C" ||
+            option == "--chdir" || option == "-P" || option == "--path" ||
+            option == "--argv0") {
+          i = std::min(i + 2, words.size());
+          continue;
+        }
+        if (option.rfind("--unset=", 0) == 0 || option.rfind("--chdir=", 0) == 0 ||
+            option.rfind("--path=", 0) == 0 || option.rfind("--argv0=", 0) == 0) {
+          ++i;
+          continue;
+        }
+        if (option == "-S" || option == "--split-string") {
+          if (i + 1 >= words.size()) return false;
+          std::string split_command = words[i + 1];
+          for (std::size_t arg = i + 2; arg < words.size(); ++arg) {
+            split_command += " " + words[arg];
+          }
+          return HasWrappedFindDelete(split_command, depth + 1);
+        }
+        if (!option.empty() && option[0] == '-') break;
+        if (option.find('=') != std::string::npos) {
+          ++i;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (executable == "command") {
+      ++i;
+      if (i < words.size() && words[i] == "-p") ++i;
+      if (i < words.size() && words[i] == "--") ++i;
+      if (i < words.size() && (words[i] == "-v" || words[i] == "-V")) return false;
+      continue;
+    }
+    if (executable == "exec") {
+      ++i;
+      while (i < words.size() && words[i].size() > 1 && words[i][0] == '-') {
+        if (words[i] == "-a") i = std::min(i + 2, words.size());
+        else ++i;
+      }
+      continue;
+    }
+    if (executable == "nohup" || executable == "setsid") {
+      ++i;
+      if (executable == "setsid") {
+        while (i < words.size() && !words[i].empty() && words[i][0] == '-') ++i;
+      }
+      continue;
+    }
+    if (executable == "timeout") {
+      ++i;
+      while (i < words.size() && !words[i].empty() && words[i][0] == '-') {
+        const std::string option = words[i++];
+        if ((option == "-k" || option == "--kill-after" || option == "-s" ||
+             option == "--signal") && i < words.size()) {
+          ++i;
+        }
+      }
+      if (i < words.size()) ++i;  // duration
+      continue;
+    }
+    if (executable == "nice") {
+      ++i;
+      if (i < words.size() && (words[i] == "-n" || words[i] == "--adjustment")) {
+        i = std::min(i + 2, words.size());
+      } else if (i < words.size() && words[i].rfind("--adjustment=", 0) == 0) {
+        ++i;
+      } else if (i < words.size() && words[i] == "--") {
+        ++i;
+      } else if (i < words.size() && words[i].size() > 1 && words[i][0] == '-') {
+        ++i;
+      }
+      continue;
+    }
+    if (executable == "busybox") {
+      ++i;
+      continue;
+    }
+    if (executable == "bash" || executable == "sh" || executable == "zsh" ||
+        executable == "dash" || executable == "ksh" || executable == "fish") {
+      for (std::size_t flag = i + 1; flag < words.size(); ++flag) {
+        if (words[flag].size() > 1 && words[flag][0] == '-' &&
+            words[flag].find('c') != std::string::npos) {
+          return flag + 1 < words.size() &&
+                 HasWrappedFindDelete(words[flag + 1], depth + 1);
+        }
+      }
+      return false;
+    }
+    if (executable != "find") return false;
+    return std::find(words.begin() + static_cast<std::ptrdiff_t>(i + 1), words.end(),
+                     "-delete") != words.end();
+  }
+  return false;
+}
+
+bool HasWrappedFindDelete(const std::string& command, std::size_t depth) {
+  if (depth > 4) return false;
+  for (const std::string& part : SplitShellCommands(command)) {
+    if (IsFindDeletePart(part, depth)) return true;
+  }
+  return false;
+}
+
+}  // namespace
 
 bool IsDangerousCommand(const std::string& command) {
   const std::string lower = shared::ToLower(command);
@@ -63,6 +257,7 @@ bool IsDangerousCommand(const std::string& command) {
   for (const char* pattern : kPatterns) {
     if (lower.find(shared::ToLower(pattern)) != std::string::npos) return true;
   }
+  if (HasWrappedFindDelete(command, 0)) return true;
   return false;
 }
 

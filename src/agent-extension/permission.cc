@@ -39,7 +39,7 @@ AgentExtension PermissionExtension(PermissionExtensionOptions options) {
           if (decision.behavior == permission::Behavior::kAllow) return ToolDecision::Allow();
           const std::string reason = format_reason ? format_reason(decision, summary)
                                                    : DefaultReason(decision);
-          return ToolDecision::Block(reason);
+          return ToolDecision::PermissionBlock(reason);
         });
       }};
 }

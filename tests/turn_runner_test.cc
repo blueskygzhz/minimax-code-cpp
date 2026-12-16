@@ -85,6 +85,22 @@ class EchoTool : public Tool {
   ToolDefinition definition_;
 };
 
+class StructuredErrorTool : public Tool {
+ public:
+  StructuredErrorTool() {
+    definition_.name = "coded_error";
+    definition_.description = "structured error fixture";
+    definition_.schema = {{"type", "object"}};
+  }
+  const ToolDefinition& Definition() const override { return definition_; }
+  ToolResult Execute(const nlohmann::json&) override {
+    return {definition_.name, "failure", true, false, "EACCES"};
+  }
+
+ private:
+  ToolDefinition definition_;
+};
+
 AssistantMessage Reply(std::vector<ContentBlock> content, StopReason reason) {
   AssistantMessage message;
   message.content = std::move(content);
@@ -250,6 +266,16 @@ TEST(TurnRunnerTest, CompactedContinuationHintReachesTheRequestOnly) {
 }
 
 TEST(TurnRunnerTest, PermissionDenialBecomesAToolError) {
+  std::vector<std::string> permission_blocked_ids;
+  agent_extension::AgentExtension observer{
+      "permission-observer", "", [&permission_blocked_ids](agent_extension::ExtensionApi& api) {
+        api.StepEndHandler([&permission_blocked_ids](const agent_extension::StepEndEvent& event) {
+          permission_blocked_ids = event.permission_blocked_tool_call_ids;
+          return std::vector<std::string>();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(observer);
   ScriptedProvider provider({
       Reply({ToolCallBlock{"c1", "echo", {{"text", "hi"}}}}, StopReason::kToolUse),
       Reply({TextBlock{"ok"}}, StopReason::kStop),
@@ -261,12 +287,41 @@ TEST(TurnRunnerTest, PermissionDenialBecomesAToolError) {
     reason = "denied by test";
     return false;
   };
+  options.extensions = &extensions;
   agent_runtime::Context context;
   TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
   EXPECT_EQ(result.status, TurnStatus::kSucceeded);
   const auto& tool_message = std::get<ToolResultMessage>(context.messages[1]);
   EXPECT_TRUE(tool_message.is_error);
   EXPECT_EQ(tool_message.text, "denied by test");
+  EXPECT_EQ(permission_blocked_ids, (std::vector<std::string>{"c1"}));
+}
+
+TEST(TurnRunnerTest, StructuredToolErrorCodeReachesStepObservers) {
+  std::vector<std::string> observed_codes;
+  agent_extension::AgentExtension observer{
+      "error-code-observer", "", [&observed_codes](agent_extension::ExtensionApi& api) {
+        api.StepEndHandler([&observed_codes](const agent_extension::StepEndEvent& event) {
+          observed_codes = event.tool_error_codes;
+          return std::vector<std::string>();
+        });
+      }};
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(observer);
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"coded-call", "coded_error", nlohmann::json::object()}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  tools.Add(std::make_unique<StructuredErrorTool>());
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  agent_runtime::Context context;
+  const TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(observed_codes, (std::vector<std::string>{"EACCES"}));
 }
 
 TEST(TurnRunnerTest, RetriesRetryableFailuresWithoutOutput) {

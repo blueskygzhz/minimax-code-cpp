@@ -58,6 +58,12 @@ nlohmann::json ToolCallStart(const std::string& tool_call_id, const std::string&
                              const nlohmann::json& input);
 nlohmann::json ToolCallUpdate(const std::string& tool_call_id, const std::string& tool_name,
                               const std::string& output, bool is_error);
+nlohmann::json PermissionRequestParams(const std::string& session_id,
+                                       const std::string& tool_call_id,
+                                       const std::string& tool_name,
+                                       const std::string& tool_description,
+                                       const nlohmann::json& input,
+                                       bool allow_always_supported);
 nlohmann::json CurrentModeUpdate(const std::string& mode_id);
 
 }  // namespace mcode::acp

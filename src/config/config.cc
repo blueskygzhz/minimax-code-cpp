@@ -1,5 +1,6 @@
 #include "config/config.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -17,6 +18,53 @@ using json = nlohmann::json;
 std::string Env(const char* name) {
   const char* value = std::getenv(name);
   return value != nullptr ? value : "";
+}
+
+bool IsThinkingFormat(const std::string& value) {
+  static const std::vector<std::string> formats = {
+      "openai", "openrouter", "together", "deepseek", "zai", "qwen",
+      "qwen-chat-template", "string-thinking", "ant-ling"};
+  return std::find(formats.begin(), formats.end(), value) != formats.end();
+}
+
+void ApplyCompat(const json& value, OpenAICompatOverrides& compat) {
+  if (!value.is_object()) return;
+  if (value.contains("maxTokensField") && value["maxTokensField"].is_string()) {
+    const std::string field = value["maxTokensField"].get<std::string>();
+    if (field == "max_tokens" || field == "max_completion_tokens") {
+      compat.max_tokens_field = field;
+    }
+  }
+  if (value.contains("supportsUsageInStreaming") &&
+      value["supportsUsageInStreaming"].is_boolean()) {
+    compat.supports_usage_in_streaming = value["supportsUsageInStreaming"].get<bool>();
+  }
+  if (value.contains("supportsReasoningEffort") &&
+      value["supportsReasoningEffort"].is_boolean()) {
+    compat.supports_reasoning_effort = value["supportsReasoningEffort"].get<bool>();
+  }
+  if (value.contains("thinkingFormat") && value["thinkingFormat"].is_string()) {
+    const std::string format = value["thinkingFormat"].get<std::string>();
+    if (IsThinkingFormat(format)) compat.thinking_format = format;
+  }
+}
+
+void ApplyModelConfig(const json& value, ModelConfigOverrides& model) {
+  if (!value.is_object()) return;
+  if (value.contains("reasoning") && value["reasoning"].is_boolean()) {
+    model.reasoning = value["reasoning"].get<bool>();
+  }
+  if (value.contains("compat")) ApplyCompat(value["compat"], model.compat);
+  if (value.contains("thinkingLevelMap") && value["thinkingLevelMap"].is_object()) {
+    model.thinking_level_map.clear();
+    for (auto it = value["thinkingLevelMap"].begin(); it != value["thinkingLevelMap"].end(); ++it) {
+      if (it.value().is_string()) {
+        model.thinking_level_map[it.key()] = it.value().get<std::string>();
+      } else if (it.value().is_null()) {
+        model.thinking_level_map[it.key()] = std::nullopt;
+      }
+    }
+  }
 }
 
 bool ReadFile(const fs::path& path, std::string& out) {
@@ -47,6 +95,12 @@ void ApplyProvider(const std::string& id, const json& value, Config& config) {
   provider.api_key = value.value("apiKey", value.value("api_key", provider.api_key));
   provider.api_key_env =
       value.value("apiKeyEnv", value.value("api_key_env", provider.api_key_env));
+  if (value.contains("compat")) ApplyCompat(value["compat"], provider);
+  if (value.contains("models") && value["models"].is_object()) {
+    for (auto it = value["models"].begin(); it != value["models"].end(); ++it) {
+      ApplyModelConfig(it.value(), provider.models[it.key()]);
+    }
+  }
 }
 
 void ApplyHooks(const json& value, Config& config) {

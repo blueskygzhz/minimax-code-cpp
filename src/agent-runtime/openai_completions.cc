@@ -1,6 +1,7 @@
 #include "agent-runtime/openai_completions.h"
 
 #include <algorithm>
+#include <cctype>
 #include <map>
 #include <optional>
 #include <string>
@@ -15,6 +16,101 @@ std::string JoinUrl(const std::string& base, const std::string& path) {
   std::string root = base;
   while (!root.empty() && root.back() == '/') root.pop_back();
   return root + path;
+}
+
+std::string Lower(std::string value) {
+  std::transform(value.begin(), value.end(), value.begin(),
+                 [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+  return value;
+}
+
+std::string UrlHost(const std::string& url) {
+  const std::size_t scheme = url.find("://");
+  const std::size_t start = scheme == std::string::npos ? 0 : scheme + 3;
+  const std::size_t end = url.find_first_of("/:?#", start);
+  return Lower(url.substr(start, end == std::string::npos ? std::string::npos : end - start));
+}
+
+bool HostMatches(const std::string& host, const std::string& domain) {
+  return host == domain ||
+         (host.size() > domain.size() && host.compare(host.size() - domain.size(), domain.size(),
+                                                       domain) == 0 &&
+          host[host.size() - domain.size() - 1] == '.');
+}
+
+struct OpenAICompat {
+  std::string max_tokens_field = "max_completion_tokens";
+  bool supports_usage_in_streaming = true;
+  bool supports_reasoning_effort = true;
+  std::string thinking_format = "openai";
+};
+
+OpenAICompat ResolveOpenAICompat(const ModelConfig& model) {
+  const std::string provider = Lower(model.provider_id);
+  const std::string host = UrlHost(model.base_url);
+  const auto has_provider = [&](const char* id) { return provider == id; };
+  const bool mistral = has_provider("mistral") || host == "api.mistral.ai";
+  const bool moonshot = has_provider("moonshotai") || has_provider("moonshotai-cn") ||
+                        host.rfind("api.moonshot.", 0) == 0;
+  const bool together = has_provider("together") || host == "api.together.ai" ||
+                        host == "api.together.xyz";
+  const bool cloudflare_gateway = has_provider("cloudflare-ai-gateway") ||
+                                  HostMatches(host, "gateway.ai.cloudflare.com");
+  const bool nvidia = has_provider("nvidia") || host == "integrate.api.nvidia.com";
+  const bool ant_ling = has_provider("ant-ling") || HostMatches(host, "api.ant-ling.com");
+  const bool chutes = HostMatches(host, "chutes.ai");
+  const bool zai = has_provider("zai") || has_provider("zai-coding-cn") ||
+                   HostMatches(host, "api.z.ai") || host == "open.bigmodel.cn";
+  const bool grok = has_provider("xai") || host == "api.x.ai";
+  const bool deepseek = has_provider("deepseek") || HostMatches(host, "deepseek.com");
+  const bool openrouter = has_provider("openrouter") || HostMatches(host, "openrouter.ai");
+
+  OpenAICompat compat;
+  if (chutes || moonshot || cloudflare_gateway || together || nvidia || ant_ling || mistral) {
+    compat.max_tokens_field = "max_tokens";
+  }
+  if (mistral) compat.supports_usage_in_streaming = false;
+  if (grok || zai || moonshot || together || cloudflare_gateway || nvidia || ant_ling || mistral) {
+    compat.supports_reasoning_effort = false;
+  }
+  if (deepseek) {
+    compat.thinking_format = "deepseek";
+  } else if (zai) {
+    compat.thinking_format = "zai";
+  } else if (together) {
+    compat.thinking_format = "together";
+  } else if (ant_ling) {
+    compat.thinking_format = "ant-ling";
+  } else if (openrouter) {
+    compat.thinking_format = "openrouter";
+  }
+
+  if (model.max_tokens_field &&
+      (*model.max_tokens_field == "max_tokens" ||
+       *model.max_tokens_field == "max_completion_tokens")) {
+    compat.max_tokens_field = *model.max_tokens_field;
+  }
+  if (model.supports_usage_in_streaming) {
+    compat.supports_usage_in_streaming = *model.supports_usage_in_streaming;
+  }
+  if (model.supports_reasoning_effort) {
+    compat.supports_reasoning_effort = *model.supports_reasoning_effort;
+  }
+  if (model.thinking_format) compat.thinking_format = *model.thinking_format;
+  return compat;
+}
+
+std::string MapThinkingLevel(const ModelConfig& model, const std::string& level) {
+  const auto mapped = model.thinking_level_map.find(level);
+  if (mapped != model.thinking_level_map.end() && mapped->second) return *mapped->second;
+  return level;
+}
+
+std::optional<std::string> ThinkingOffValue(const ModelConfig& model,
+                                            const std::string& default_value) {
+  const auto mapped = model.thinking_level_map.find("off");
+  if (mapped == model.thinking_level_map.end()) return default_value;
+  return mapped->second;
 }
 
 std::int64_t TokenCount(const json& object, const char* key, std::int64_t fallback = 0) {
@@ -246,13 +342,63 @@ nlohmann::json BuildOpenAICompletionsBody(const ModelConfig& model, const Contex
     }
   }
 
+  const OpenAICompat compat = ResolveOpenAICompat(model);
   json body = {
       {"model", model.id},
       {"messages", messages},
       {"stream", true},
-      {"stream_options", {{"include_usage", true}}},
-      {"max_tokens", model.max_tokens},
   };
+  if (compat.supports_usage_in_streaming) {
+    body["stream_options"] = {{"include_usage", true}};
+  }
+  body[compat.max_tokens_field] = model.max_tokens;
+  if (model.reasoning) {
+    const bool has_effort = !model.effort.empty();
+    if (compat.thinking_format == "zai") {
+      body["thinking"] = {{"type", has_effort ? "enabled" : "disabled"}};
+    } else if (compat.thinking_format == "qwen") {
+      body["enable_thinking"] = has_effort;
+    } else if (compat.thinking_format == "qwen-chat-template") {
+      body["chat_template_kwargs"] = {
+          {"enable_thinking", has_effort}, {"preserve_thinking", true}};
+    } else if (compat.thinking_format == "deepseek") {
+      body["thinking"] = {{"type", has_effort ? "enabled" : "disabled"}};
+      if (has_effort && compat.supports_reasoning_effort) {
+        body["reasoning_effort"] = MapThinkingLevel(model, model.effort);
+      }
+    } else if (compat.thinking_format == "openrouter") {
+      if (has_effort) {
+        body["reasoning"] = {{"effort", MapThinkingLevel(model, model.effort)}};
+      } else if (const auto off = ThinkingOffValue(model, "none")) {
+        body["reasoning"] = {{"effort", *off}};
+      }
+    } else if (compat.thinking_format == "ant-ling") {
+      if (has_effort) {
+        const auto mapped = model.thinking_level_map.find(model.effort);
+        if (mapped != model.thinking_level_map.end() && mapped->second) {
+          body["reasoning"] = {{"effort", *mapped->second}};
+        }
+      }
+    } else if (compat.thinking_format == "together") {
+      body["reasoning"] = {{"enabled", has_effort}};
+      if (has_effort && compat.supports_reasoning_effort) {
+        body["reasoning_effort"] = MapThinkingLevel(model, model.effort);
+      }
+    } else if (compat.thinking_format == "string-thinking") {
+      if (has_effort) {
+        body["thinking"] = MapThinkingLevel(model, model.effort);
+      } else if (const auto off = ThinkingOffValue(model, "none")) {
+        body["thinking"] = *off;
+      }
+    } else if (has_effort && compat.supports_reasoning_effort) {
+      body["reasoning_effort"] = MapThinkingLevel(model, model.effort);
+    } else if (!has_effort && compat.supports_reasoning_effort) {
+      const auto off = model.thinking_level_map.find("off");
+      if (off != model.thinking_level_map.end() && off->second) {
+        body["reasoning_effort"] = *off->second;
+      }
+    }
+  }
   if (!context.tools.empty()) {
     json tools = json::array();
     for (const ToolSpec& tool : context.tools) {

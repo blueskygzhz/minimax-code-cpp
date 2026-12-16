@@ -152,6 +152,8 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
   extension_turn.workspace_dir = options.cwd.string();
   std::vector<ar::ToolResultMessage> observations;
   std::vector<nlohmann::json> observation_args;
+  std::vector<std::string> permission_blocked_tool_call_ids;
+  std::vector<std::string> observation_error_codes;
   struct TurnEndGuard {
     const agent_extension::ExtensionSet* extensions = nullptr;
     const agent_extension::TurnCtx* turn = nullptr;
@@ -448,6 +450,8 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       Tool* tool = tools.Find(call->name);
       std::string deny_reason;
       bool hook_blocked = false;
+      bool permission_blocked = false;
+      std::string tool_error_code;
       nlohmann::json extension_args = call->arguments;
       agent_extension::ToolCallCtx extension_call;
       extension_call.turn = extension_turn;
@@ -463,6 +467,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
             options.extensions->BeforeToolCall(extension_call);
         if (decision.block) {
           hook_blocked = true;
+          permission_blocked = decision.permission_blocked;
           deny_reason = decision.reason;
         }
       }
@@ -473,6 +478,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
                                   call->name, call->arguments, nlohmann::json(), ""),
             options.cwd);
         hook_blocked = pre.blocked;
+        permission_blocked = false;
         deny_reason = pre.reason;
         ApplyHookSideEffects(pre, events, &context);
       }
@@ -484,6 +490,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
         tool_result.is_error = true;
       } else if (options.authorize &&
                  !options.authorize(tool->Definition(), extension_args, deny_reason)) {
+        permission_blocked = true;
         tool_result.text = deny_reason.empty() ? "Permission denied for " + call->name : deny_reason;
         tool_result.is_error = true;
       } else {
@@ -491,6 +498,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
         tool_result.text = std::move(output.text);
         tool_result.is_error = output.is_error;
         terminate = output.terminate;
+        tool_error_code = std::move(output.error_code);
       }
 
       if (options.extensions != nullptr && tool != nullptr) {
@@ -514,6 +522,9 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       if (events.on_tool_end) events.on_tool_end(tool_result);
       observations.push_back(tool_result);
       observation_args.push_back(call->arguments);
+      if (permission_blocked) permission_blocked_tool_call_ids.push_back(call->id);
+      observation_error_codes.push_back(
+          tool_result.is_error ? std::move(tool_error_code) : std::string());
       if (terminate) {
         // A lifecycle tool ends the Turn as soon as its result is recorded.
         result.status = TurnStatus::kSucceeded;
@@ -524,13 +535,16 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
     }
 
     if (options.extensions != nullptr) {
-      for (std::string& steering :
-           options.extensions->StepEnd({extension_turn, observations, observation_args, false})) {
+      for (std::string& steering : options.extensions->StepEnd(
+               {extension_turn, observations, observation_args, false,
+                permission_blocked_tool_call_ids, observation_error_codes})) {
         context.messages.push_back(ar::UserMessage{std::move(steering), ar::NowMillis()});
       }
     }
     observations.clear();
     observation_args.clear();
+    permission_blocked_tool_call_ids.clear();
+    observation_error_codes.clear();
   }
 
   result.status = TurnStatus::kLimitExceeded;

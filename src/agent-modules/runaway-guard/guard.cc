@@ -29,84 +29,104 @@ std::string Guard::ReminderText(SignalKind signal, int occurrences) {
            "failed from this signal." +
            suffix + "\n</system-reminder>";
   }
-  return "<system-reminder>\n[runaway guard] The same tool result has now occurred " +
-         std::to_string(occurrences) +
-         " times in a row without a state change. Do not repeat the same route unchanged; "
-         "change strategy or report the blocker." +
-         suffix + "\n</system-reminder>";
+  // Result repeats and ABAB cycles are observations, not reminder candidates.
+  return {};
 }
 
-std::optional<Reminder> Guard::Observe(const std::string& turn_id,
+std::optional<Reminder> Guard::Observe(const std::string& session_id,
+                                       const std::string& turn_id,
                                        const std::vector<StepObservation>& observations,
                                        bool should_remind) {
-  if (turn_id != turn_id_) {
-    turn_id_ = turn_id;
-    state_.Reset();
-  }
-  state_.step_index += 1;
+  std::lock_guard<std::mutex> lock(mutex_);
+  State& state = states_[RunKey{session_id, turn_id}];
+  state.step_index += 1;
 
+  bool saw_observation = false;
   for (const StepObservation& observation : observations) {
-    const std::string action =
-        ActionKey(observation.tool_name, nlohmann::json::parse(observation.arguments_json,
-                                                              nullptr, false),
+    if (observation.permission_blocked) continue;
+    saw_observation = true;
+    const std::optional<std::string> action =
+        ActionKey(state.secret, observation.tool_name, observation.arguments,
                   options_.max_fingerprint_bytes);
-    if (action == state_.last_action_key) {
-      state_.action_streak += 1;
-    } else {
-      state_.last_action_key = action;
-      state_.action_streak = 1;
-    }
-
-    const std::string result = ResultKey(observation.result_text, observation.is_error);
-    if (result == state_.last_result_key) {
-      state_.result_streak += 1;
-    } else {
-      state_.last_result_key = result;
-      state_.result_streak = 1;
-    }
-
-    if (observation.is_error) {
-      const std::string family = ErrorFamily(observation.tool_name, observation.result_text);
-      if (family == state_.last_error_family) {
-        state_.error_streak += 1;
+    if (action) {
+      if (*action == state.last_action_key) {
+        state.action_streak += 1;
       } else {
-        state_.last_error_family = family;
-        state_.error_streak = 1;
+        state.last_action_key = *action;
+        state.action_streak = 1;
+      }
+      state.action_history.push_back(*action);
+      while (state.action_history.size() > 4) state.action_history.pop_front();
+    } else {
+      state.last_action_key.clear();
+      state.action_streak = 0;
+      state.action_history.clear();
+    }
+
+    const std::optional<std::string> result =
+        ResultKey(state.secret, observation.result_text, observation.is_error);
+    if (result) {
+      if (*result == state.last_result_key) {
+        state.result_streak += 1;
+      } else {
+        state.last_result_key = *result;
+        state.result_streak = 1;
       }
     } else {
-      state_.last_error_family.clear();
-      state_.error_streak = 0;
+      state.last_result_key.clear();
+      state.result_streak = 0;
     }
 
-    state_.action_history.push_back(action);
-    while (state_.action_history.size() > 4) state_.action_history.pop_front();
+    if (observation.is_error && !observation.expected_error) {
+      const std::optional<std::string> family = ErrorFamily(
+          state.secret, observation.tool_name, observation.result_text, observation.error_code,
+          action.value_or(std::string()));
+      if (family) {
+        if (*family == state.last_error_family) {
+          state.error_streak += 1;
+        } else {
+          state.last_error_family = *family;
+          state.error_streak = 1;
+        }
+      } else {
+        state.last_error_family.clear();
+        state.error_streak = 0;
+      }
+    } else {
+      state.last_error_family.clear();
+      state.error_streak = 0;
+    }
   }
 
-  if (!should_remind || state_.reminder_attempted) return std::nullopt;
-  const int threshold = options_.remind_after_occurrences;
+  // An excluded-only step is still an interruption: do not bridge a detection
+  // streak across a permission denial or a step with no eligible tool result.
+  if (!saw_observation) {
+    state.last_action_key.clear();
+    state.action_streak = 0;
+    state.action_history.clear();
+    state.last_result_key.clear();
+    state.result_streak = 0;
+    state.last_error_family.clear();
+    state.error_streak = 0;
+  }
 
-  SignalKind signal = SignalKind::kExactActionRepeat;
+  if (!should_remind || state.reminder_attempted || options_.remind_after_occurrences <= 0) {
+    return std::nullopt;
+  }
+  const int threshold = options_.remind_after_occurrences;
+  SignalKind signal;
   int occurrences = 0;
-  if (state_.error_streak >= threshold) {
+  if (state.error_streak >= threshold) {
     signal = SignalKind::kSameErrorFamily;
-    occurrences = state_.error_streak;
-  } else if (state_.action_streak >= threshold) {
+    occurrences = state.error_streak;
+  } else if (state.action_streak >= threshold) {
     signal = SignalKind::kExactActionRepeat;
-    occurrences = state_.action_streak;
-  } else if (state_.result_streak >= threshold) {
-    signal = SignalKind::kExactResultRepeat;
-    occurrences = state_.result_streak;
-  } else if (state_.action_history.size() == 4 &&
-             state_.action_history[0] == state_.action_history[2] &&
-             state_.action_history[1] == state_.action_history[3] &&
-             state_.action_history[0] != state_.action_history[1]) {
-    signal = SignalKind::kAbabActionCycle;
-    occurrences = 4;
+    occurrences = state.action_streak;
   } else {
     return std::nullopt;
   }
 
-  state_.reminder_attempted = true;
+  state.reminder_attempted = true;
   Reminder reminder;
   reminder.signal = signal;
   reminder.occurrences = occurrences;
@@ -114,11 +134,9 @@ std::optional<Reminder> Guard::Observe(const std::string& turn_id,
   return reminder;
 }
 
-void Guard::Clear(const std::string& turn_id) {
-  if (turn_id.empty() || turn_id == turn_id_) {
-    state_.Reset();
-    turn_id_.clear();
-  }
+void Guard::Clear(const std::string& session_id, const std::string& turn_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  states_.erase(RunKey{session_id, turn_id});
 }
 
 }  // namespace mcode::agent_modules::runaway_guard

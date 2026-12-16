@@ -67,6 +67,30 @@ bool ResolveModelConfig(const config::Config& config, const ModelReference& refe
   model.api_key = config::ResolveApiKey(config, provider_config);
   model.max_tokens = max_tokens_override > 0 ? max_tokens_override : spec.output_limit;
   model.context_window = spec.context_window;
+  model.reasoning = spec.reasoning;
+  model.max_tokens_field = provider_config.max_tokens_field;
+  model.supports_usage_in_streaming = provider_config.supports_usage_in_streaming;
+  model.supports_reasoning_effort = provider_config.supports_reasoning_effort;
+  model.thinking_format = provider_config.thinking_format;
+
+  const auto model_config = provider_config.models.find(reference.model_id);
+  if (model_config != provider_config.models.end()) {
+    const config::ModelConfigOverrides& overrides = model_config->second;
+    if (overrides.reasoning) model.reasoning = *overrides.reasoning;
+    if (overrides.compat.max_tokens_field) {
+      model.max_tokens_field = overrides.compat.max_tokens_field;
+    }
+    if (overrides.compat.supports_usage_in_streaming) {
+      model.supports_usage_in_streaming = overrides.compat.supports_usage_in_streaming;
+    }
+    if (overrides.compat.supports_reasoning_effort) {
+      model.supports_reasoning_effort = overrides.compat.supports_reasoning_effort;
+    }
+    if (overrides.compat.thinking_format) {
+      model.thinking_format = overrides.compat.thinking_format;
+    }
+    model.thinking_level_map = overrides.thinking_level_map;
+  }
 
   out.provider.id = provider_config.id.empty() ? reference.provider_id : provider_config.id;
   out.provider.api = provider_config.api;

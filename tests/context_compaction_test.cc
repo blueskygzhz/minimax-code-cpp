@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -357,6 +358,23 @@ TEST(CheckpointProtocolTest, OutputBudgetIsTheLargerOfReserveAndWindowShareCappe
   EXPECT_EQ(CheckpointMaxOutputTokens(16384, 32768, 0), 13107);
   EXPECT_EQ(CheckpointMaxOutputTokens(16384, 8000, 128000), 8000);
   EXPECT_EQ(CheckpointMaxOutputTokens(16384, 32768, 1000000), 32768);
+}
+
+TEST(CheckpointProtocolTest, OutputBudgetValidatesSafeIntegerInputsAndSupportsZero) {
+  EXPECT_THROW(CheckpointMaxOutputTokens(-1, 100, 0), std::invalid_argument);
+  EXPECT_THROW(CheckpointMaxOutputTokens(100, -1, 0), std::invalid_argument);
+
+  EXPECT_EQ(CheckpointMaxOutputTokens(0, 0, 0), 0);
+  EXPECT_EQ(CheckpointMaxOutputTokens(0, 100, 0), 0);
+  EXPECT_EQ(CheckpointMaxOutputTokens(100, 0, 0), 0);
+
+  constexpr std::int64_t kMaxSafeInteger = 9007199254740991LL;
+  EXPECT_EQ(CheckpointMaxOutputTokens(kMaxSafeInteger, kMaxSafeInteger, 0),
+            7205759403792792LL);
+  EXPECT_THROW(CheckpointMaxOutputTokens(kMaxSafeInteger + 1, kMaxSafeInteger, 0),
+               std::invalid_argument);
+  EXPECT_THROW(CheckpointMaxOutputTokens(kMaxSafeInteger, kMaxSafeInteger + 1, 0),
+               std::invalid_argument);
 }
 
 TEST(CheckpointProtocolTest, RequestCarriesTheProtocolAndTheControlMessageWithoutTools) {

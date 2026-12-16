@@ -17,10 +17,11 @@ The source tree follows the package boundaries of the TypeScript repository; no 
 mechanical translation of a TS module, but each directory has the same owner and contract.
 See [NOTICE](NOTICE) for the exact upstream files that were ported.
 
-Not included: the interactive TUI, the JavaScript plugin runtime, sandboxing, sub-agents,
-OAuth and managed accounts, cloud/browser tools, image/PDF/video input, compaction, PTC
-(`run_code`), the advisor model and the LLM permission classifier. The ACP server exposes the
-local subset: sessions, prompts, permission prompts and the advertised extension method names.
+Not included: the interactive TUI, the JavaScript plugin runtime, process sandboxing, OAuth
+and managed accounts, cloud/browser tools, image/PDF/video prompt input, PTC (`run_code`), the
+advisor model and the LLM permission classifier. The headless port includes local sub-agents,
+default checkpoint compaction and an opt-in reduced segment-compaction profile; these do not
+make the full desktop/runtime feature set equivalent. Remaining differences are listed below.
 
 ## Layout
 
@@ -95,18 +96,22 @@ follows `packages/code-acp` and `packages/tui/src/acp`:
   `goal_update`, `delegation_update`) are sent only to a client that opts in through
   `_meta["minimax-code/extensions"]` in `initialize`, as in the reference.
 
-An ASK permission decision becomes a `session/request_permission` round trip; a client that
-answers `allow_always` is remembered per Session. `mcode/session/steer` appends the text to the
-streaming Turn as user input. The queue is persisted under `<dataDir>/acp/queues`, goals under
-`<dataDir>/goals.json`, and `session/fork` copies the ledger into a `branch` Session.
+An ASK permission decision becomes a `session/request_permission` round trip. The current ACP
+server does not advertise or persist `allow_always`; `allow-once` is supported. `mcode/session/steer`
+appends the text to the streaming Turn as user input. The queue is persisted under
+`<dataDir>/acp/queues`, goals under `<dataDir>/goals.json`, and `session/fork` copies the ledger
+into a `branch` Session.
 `mcode/session/btw` seeds a hidden child Session from the parent history and answers from it.
 
-Deviations: `mcode/session/queue/steer` only steers a Turn that is already streaming (the
-reference can activate a new one); delegated agents cannot be started, so `delegation/message`
-answers with the reference's "no running Turn" rejection and `delegation/get` lists only child
-Sessions that exist; per-session `mcpServers` from `session/new` are accepted but not applied
-(MCP servers come from `config.yaml`); the npm bootstrap, cache and `login` hand-off of the
-`code-acp` launcher are launcher concerns and are not part of the binary.
+`mcode/session/queue/steer` steers an active Turn or activates a queued item into a new Turn
+when the Session is idle. Delegation can start child Sessions and Turns, steer a running child,
+return snapshots and transcripts, and stop nested work. Turns with a delegation runtime expose
+the local `task`, `task_query`, `task_output`, `task_stop`, and `task_append` tools; this includes
+ACP parent Sessions as well as delegated child Turns. Per-session
+`mcpServers` from `session/new`/`session/fork` overlay `config.yaml` servers; stdio servers are
+started, while HTTP/SSE servers are unsupported and produce a warning. The npm bootstrap, cache
+and `login` hand-off of the `code-acp` launcher are launcher concerns and are not part of the
+binary.
 
 `exec` implements the CLI contract of the reference:
 
@@ -186,7 +191,7 @@ Each Run writes the V2 layout under `<dataDir>/v2/sessions/YYYY/MM/DD/<sessionId
 ```
 manifest.json   artifact index (schemaVersion 1, layout "v2-final-dated-session")
 snapshot.json   session metadata (status, model, context/prompt mode)
-ledger.jsonl    canonical model history
+ledger.jsonl    model-history messages in JSONL form
 display.jsonl   user-facing transcript
 reports/        Run artifacts
 ```
@@ -205,16 +210,17 @@ The ledger is loaded before a resumed Run and appended after each turn, so `--se
 | `grep` | `pattern`, `path`, `glob`, `output_mode` (`files_with_matches`/`content`/`count`), `ignoreCase`, `literal`, `context`, `limit`, `offset`; in-process `std::regex` |
 | `glob` | `pattern`, `path`, `include_ignored`, `limit` (200), `offset`, `sort` (`none`/`modified`) |
 
-Differences from the reference: `grep`/`glob` are implemented with `std::regex` and a
-directory walk rather than ripgrep, so `.gitignore` semantics are approximated by a fixed
-skip list; binary/media/PDF/video handling is not ported; sensitive files (`.env`, keys,
+Turns with a delegation runtime additionally expose `task`, `task_query`, `task_output`,
+`task_stop`, and `task_append` for local sub-agent runs. Differences from the reference: `grep`/`glob` use
+`std::regex` and a directory walk rather than ripgrep, so ignore behavior is approximated by a
+fixed skip list; binary/media/PDF/video handling is not ported; sensitive files (`.env`, keys,
 `.ssh`, VCS metadata) are always excluded.
 
-The `smart` permission policy is a deterministic local approximation of the reference's
-auto classifier: workspace reads and writes are allowed, paths outside the workspace and
-destructive shell commands are denied, and secrets are denied. `full` and `off` allow every
-call. A denied call is returned to the model as a tool error instead of prompting, because a
-headless host cannot ask.
+The `smart` policy is a deterministic local approximation: workspace reads and writes are
+allowed, external paths produce an ASK decision, sensitive paths and destructive shell
+patterns are denied. Since headless execution cannot prompt, ASK fails closed as a tool error.
+`full` bypasses ordinary ASK decisions but not explicit deny rules or hard safety denials;
+`off` skips checker decisions after explicit deny rules.
 
 Hooks are command hooks: the payload arrives as JSON on stdin, and a JSON answer may return
 `{"decision":"block","reason":"..."}`, `systemMessage` or
@@ -231,21 +237,23 @@ extensions `packages/local-runtime-v2/src/services.ts` installs for a local Turn
 Mounted:
 
 - Engine defaults: `output-limit-recovery` (continue / retry / exhausted), `request-media`
-  (one repeat with compaction forced, one-shot), `tool-output-budget` (64 KiB inline, 2 KiB
-  fallback preview, `TOOL_RESULT_COMPACTION_DEFAULTS`).
-- `context-manager`: the default checkpoint. Compaction triggers on the configured output
-  budget; the dynamic budget is resolved per model call and never rewrites the configured
-  one. Admission runs after compaction, so only a context that still does not fit is refused.
-  A compaction rewrites the Session ledger; the previous ledger is archived under
-  `<session>/compactions/`.
-- `permission`, `runaway-guard` (one steering reminder per Turn), `source-reference` (file, web,
-  mcp provenance; it does not change the model-visible text), `system-reminder` (workspace),
-  `skills` (catalog in the system prompt and the `skill` loader), `session-report`.
+  (one repeat with compaction forced, one-shot), and `tool-output-budget` (64 KiB inline,
+  2 KiB fallback preview, `TOOL_RESULT_COMPACTION_DEFAULTS`). A separate web-search content
+  budget is installed, but is inert because the local core does not register `web_search`.
+- `context-manager`: the default checkpoint plus an opt-in reduced segment-compaction profile.
+  Compaction triggers on the configured output budget; the dynamic budget is resolved per model
+  call and never rewrites the configured one. Admission runs after compaction, so only a context
+  that still does not fit is refused. History generations and replacement metadata are stored
+  under `<session>/compactions/`.
+- `permission`, `runaway-guard` (one steering reminder per Turn), `system-reminder` (workspace),
+  `skills` (catalog in the system prompt and the `skill` loader), and `session-report`.
 - `plan-mode`: installed with entry disabled and no lifecycle actions. The headless host has no
   plan service, so guidance and the lifecycle tools stay hidden.
 
-Present in the library but not mounted, because no local host installs them in the reference:
+Present in the library but not mounted:
 
+- `source-reference`: local source provenance is disabled by the reference host; the C++ host
+  therefore does not mount it.
 - `wrap-up`: a Host product module (the reference's `wrapUpExtension` is not in the repo's
   local runtime). Its eligibility and argument rules are ported and tested.
 - `terminal-response-recovery`: no host in the repo mounts it.
@@ -255,25 +263,26 @@ Text constants (plan-mode guidance and reminder, wrap-up guidance, summarization
 output-limit hints, compaction summary envelope, skill notice) are verified byte-for-byte
 against the TypeScript sources.
 
-Known deviations (not fixed):
+Known reduced behavior:
 
-- Token counting is a byte/character heuristic, not the o200k BPE tokenizer, so the
-  compaction trigger can differ from the reference by a few percent.
-- The reference's segment compaction profile (per-Session opt-in: background rebuild, hard
-  line, emergency rebuild) is not ported; only the default checkpoint is.
-- The compaction archive is a copy of the replaced ledger file, not the reference's canonical
-  history generations; no replacement metadata is recorded.
-- The dynamic output budget clamps `max_tokens` only. The reference also disables reasoning
-  and sets thinking budgets per request.
-- Skill ordering has no usage history, builtin tier or new-skill protection; the skill-match
-  reminder is not wired.
-- `tool-output-budget` has no `web_search` content budget, per-tool limits or sensitive-tool
-  list, and omits the artifact format instruction.
-- `source-reference`: the web adapter is a URL scanner, not the reference's web module; the file
-  adapter has no path resolver, diff-result or generated-file tracking; the citation-alias
-  protocol is absent.
-- `miniapp-diagnostics` is not ported.
-- Token-based catalog budget uses the character heuristic.
+- Token counting uses o200k BPE for bounded text; oversized symbol runs or tokenizer failures
+  fall back to byte length and can skew token-based budgets.
+- Segment compaction includes background rebuild, hard-line handling, emergency rebuild,
+  reset, manual compaction, and idle tracing. State/results are process-memory only and are
+  dropped when the process ends. Emergency rebuild lacks per-level fitting and durable
+  provider-session rotation; idle tracing is host-polled, not timer-driven.
+- C++ archives record history generations, revisions, and replacement metadata, but their JSON
+  records are not the TypeScript canonical-history envelope format and segment-specific source
+  indexes/identity metadata are not stored.
+- OpenAI-compatible requests default to `max_completion_tokens`, with legacy provider defaults
+  and `providers.<id>.compat` overrides for the token field, streaming usage, and `reasoning_effort`.
+  Per-model compatibility overrides and provider-specific thinking request formats are not
+  implemented. The dynamic output budget reserves Anthropic thinking tokens and can disable
+  reasoning on overflow.
+- Skill ordering supports decayed usage, new-skill protection and built-in tiers; the local
+  host supplies no usage history, and does not provide a skill-match reminder matcher.
+- Tool-output budgeting supports per-tool/sensitive options, but the local host uses its global
+  64 KiB inline limit and 2 KiB fallback preview. The web-search budget is currently inert.
 
 ## SDK
 
@@ -293,15 +302,13 @@ binary through the Python SDK and needs Python 3.10+.
 
 ## Status
 
-- 188 GoogleTest cases cover the protocol/config layers, both stream parsers, the SSE
+- 448 GoogleTest cases cover the protocol/config layers, both stream parsers, the SSE
   decoder, the turn runner (tool calls, permission denial, retries, step limit,
-  cancellation, deadline, loop guard), all six tools, the permission gate, hooks, the
-  session store, the turn service and the exec contract; the agent modules; the ACP server
-  (initialize, session creation, listing, mode changes, prompt refusal without a key); and
-  the C++ SDK against a stub CLI. The ACP suite also covers the extension surface: the
-  advertised method list with and without goals, queue round trips with persistence, goal
-  status transitions, delegation snapshots, fork ledger copies, side-question preconditions
-  and the launcher flags.
+  cancellation, deadline, loop guard), all six core tools, the permission gate, hooks, the
+  session store, the turn service and the exec contract; the agent modules; the ACP server;
+  and the C++ SDK against a stub CLI. ACP coverage includes queue persistence and activation,
+  delegation runs and stops, per-session MCP settings, goals, fork ledger copies,
+  side-question preconditions and launcher flags.
 - Verified end to end against a local stand-in server: tool call, tool result, final
   answer, session resume, `--continue`, text/json/stream-json output, structured-output
   failure (exit 4), auth failure (exit 4) and timeout (exit 6).

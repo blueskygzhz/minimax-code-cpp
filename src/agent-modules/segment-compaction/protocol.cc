@@ -334,6 +334,12 @@ std::string BuildControlText(const ControlInput& input) {
   return Lines(lines);
 }
 
+std::string BuildSharedPrefixControlText(const ControlInput& input) {
+  return Lines({kSegmentSharedPrefixPreamble, "", "<checkpoint-protocol>", SegmentProtocol(),
+                "</checkpoint-protocol>", "", BuildControlText(input), "",
+                kSegmentSharedPrefixTrailer});
+}
+
 ParsedCheckpoint ParseCheckpoint(const std::string& text) {
   const std::string normalized = shared::Trim(ReplaceLineEndings(text));
   const std::size_t ledger_start = normalized.find(kLedgerOpen);

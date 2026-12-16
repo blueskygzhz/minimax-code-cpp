@@ -188,8 +188,8 @@ class Server {
   void NotifyDelegationUpdate(const std::string& root_session_id);
 
   bool RequestPermission(const std::shared_ptr<SessionState>& session, const std::string& tool_name,
-                         const nlohmann::json& input, const std::string& reason,
-                         std::string& denial);
+                         const std::string& tool_description, const nlohmann::json& input,
+                         const std::string& reason, std::string& denial);
 
   // Prompt Turns. AdmitPrompt returns false while another Turn holds the Session.
   // Every admitted Turn is released by ReleasePrompt, before its response is sent.

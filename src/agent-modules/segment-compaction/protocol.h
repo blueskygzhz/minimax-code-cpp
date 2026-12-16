@@ -36,6 +36,10 @@ struct ControlInput {
 // (no ledger, spaces or assets exist here), so they render as the empty marker.
 std::string BuildControlText(const ControlInput& input);
 
+// buildSegmentSharedPrefixControlText: the protocol wrapper carried as the one appended control
+// message when a checkpoint reuses the main request's system prompt, tools and message prefix.
+std::string BuildSharedPrefixControlText(const ControlInput& input);
+
 // The sections of an answer, in protocol order, with their trimmed bodies.
 struct CheckpointSection {
   std::string heading;

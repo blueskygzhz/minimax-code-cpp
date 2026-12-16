@@ -141,13 +141,13 @@ class BashTool : public agent_core::Tool {
     if (timed_out) {
       text += (text.empty() ? "" : "\n") + std::string("Command timed out after ") +
               std::to_string(timeout_ms) + "ms";
-      return {definition_.name, text, true};
+      return {definition_.name, text, true, false, "BASH_TIMEOUT"};
     }
     const int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
     if (exit_code != 0) {
       text += (text.empty() ? "" : "\n") + std::string("Command exited with code ") +
               std::to_string(exit_code);
-      return {definition_.name, text, true};
+      return {definition_.name, text, true, false, "EXIT_" + std::to_string(exit_code)};
     }
     return {definition_.name, text.empty() ? "(no output)" : text, false};
   }

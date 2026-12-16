@@ -1,7 +1,6 @@
 #include "shared/strings.h"
 
 #include <cctype>
-#include <cstdlib>
 #include <cstdio>
 
 namespace mcode::shared {
@@ -102,30 +101,39 @@ std::string FormatSize(std::size_t bytes) {
 }
 
 bool ParseDurationMs(const std::string& text, std::int64_t& out) {
-  std::string value = Trim(text);
+  const std::string value = Trim(text);
   if (value.empty()) return false;
   std::size_t pos = 0;
-  while (pos < value.size() &&
-         std::isdigit(static_cast<unsigned char>(value[pos])) != 0) {
-    ++pos;
-  }
+  while (pos < value.size() && value[pos] >= '0' && value[pos] <= '9') ++pos;
   if (pos == 0) return false;
-  const std::int64_t amount = std::atoll(value.substr(0, pos).c_str());
-  if (amount <= 0) return false;
+
   const std::string unit = ToLower(value.substr(pos));
   std::int64_t multiplier = 0;
   if (unit.empty() || unit == "ms") {
     multiplier = 1;
-  } else if (unit == "s" || unit == "sec" || unit == "secs") {
+  } else if (unit == "s") {
     multiplier = 1000;
-  } else if (unit == "m" || unit == "min" || unit == "mins") {
+  } else if (unit == "m") {
     multiplier = 60 * 1000;
-  } else if (unit == "h" || unit == "hr" || unit == "hrs") {
+  } else if (unit == "h") {
     multiplier = 60 * 60 * 1000;
   } else {
     return false;
   }
-  out = amount * multiplier;
+
+  // Match Number.isSafeInteger after applying the unit multiplier in the TS
+  // invocation parser, while checking before multiplication to avoid overflow.
+  constexpr std::int64_t kMaxSafeInteger = (1LL << 53) - 1;
+  const std::uint64_t max_amount =
+      static_cast<std::uint64_t>(kMaxSafeInteger / multiplier);
+  std::uint64_t amount = 0;
+  for (std::size_t i = 0; i < pos; ++i) {
+    const std::uint64_t digit = static_cast<std::uint64_t>(value[i] - '0');
+    if (amount > (max_amount - digit) / 10) return false;
+    amount = amount * 10 + digit;
+  }
+  if (amount == 0) return false;
+  out = static_cast<std::int64_t>(amount * static_cast<std::uint64_t>(multiplier));
   return true;
 }
 

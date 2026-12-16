@@ -653,7 +653,7 @@ TEST_F(DelegationAcpTest, StopCascadesThroughALiveNestedTree) {
   ASSERT_FALSE(child.empty());
   ASSERT_FALSE(grandchild.empty());
 
-  // Stopping the child stops the child's own child with it, not the root.
+  // Stopping the child requests an abort for its whole subtree, not the root.
   input_buffer.Push(DelegationLine("delegation/stop", session_id,
                                    R"(,"targetSessionId":")" + child + R"(")", 4));
   nlohmann::json stopped;
@@ -673,18 +673,22 @@ TEST_F(DelegationAcpTest, StopCascadesThroughALiveNestedTree) {
   ASSERT_TRUE(output_buffer.WaitForId(2, done)) << "the parent Turn never finished";
   EXPECT_EQ(done["result"]["stopReason"], "end_turn");
 
-  // The deepest child settles on its own thread after the gate opens, so the
-  // statuses are polled instead of read once.
+  // The receipt reflects accepted abort requests. The provider may still be
+  // returning from its gated call, so wait for both Turns to settle before
+  // checking the final snapshot instead of relying on a fixed delay.
+  const auto settle_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
   bool all_stopped = false;
-  for (int attempt = 0; attempt < 40 && !all_stopped; ++attempt) {
-    input_buffer.Push(DelegationLine("delegation/get", session_id, "", 5 + attempt));
+  int request_id = 5;
+  while (!all_stopped && std::chrono::steady_clock::now() < settle_deadline) {
+    input_buffer.Push(DelegationLine("delegation/get", session_id, "", request_id));
     nlohmann::json after;
-    ASSERT_TRUE(output_buffer.WaitForId(5 + attempt, after));
+    ASSERT_TRUE(output_buffer.WaitForId(request_id, after)) << "delegation/get never answered";
+    ++request_id;
     all_stopped = true;
     for (const nlohmann::json& member : after["result"]["snapshot"]["members"]) {
       if (member["status"] != "stopped") all_stopped = false;
     }
-    if (!all_stopped) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!all_stopped) std::this_thread::sleep_for(std::chrono::milliseconds(20));
   }
   EXPECT_TRUE(all_stopped) << "a stopped member never reported its outcome";
 

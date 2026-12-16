@@ -122,7 +122,23 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
                          "providers:\n"
                          "  minimax:\n"
                          "    baseUrl: https://proxy.invalid/v1\n"
-                         "    apiKey: secret\n";
+                         "    apiKey: secret\n"
+                         "    compat:\n"
+                         "      maxTokensField: max_tokens\n"
+                         "      supportsUsageInStreaming: false\n"
+                         "      supportsReasoningEffort: true\n"
+                         "      thinkingFormat: openrouter\n"
+                         "    models:\n"
+                         "      MiniMax-M3:\n"
+                         "        reasoning: false\n"
+                         "        thinkingLevelMap:\n"
+                         "          high: HIGH\n"
+                         "          off: null\n"
+                         "        compat:\n"
+                         "          maxTokensField: max_completion_tokens\n"
+                         "          supportsUsageInStreaming: true\n"
+                         "          supportsReasoningEffort: false\n"
+                         "          thinkingFormat: qwen\n";
   Config config;
   std::string error;
   ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
@@ -130,6 +146,25 @@ TEST_F(ConfigTest, LoadsConfigWithDefaultsAndOverrides) {
   ASSERT_EQ(config.providers.count("minimax"), 1u);
   EXPECT_EQ(config.providers["minimax"].base_url, "https://proxy.invalid/v1");
   EXPECT_EQ(config.providers["minimax"].api_key, "secret");
+  EXPECT_EQ(config.providers["minimax"].max_tokens_field.value_or(""), "max_tokens");
+  ASSERT_TRUE(config.providers["minimax"].supports_usage_in_streaming.has_value());
+  EXPECT_FALSE(*config.providers["minimax"].supports_usage_in_streaming);
+  ASSERT_TRUE(config.providers["minimax"].supports_reasoning_effort.has_value());
+  EXPECT_TRUE(*config.providers["minimax"].supports_reasoning_effort);
+  EXPECT_EQ(config.providers["minimax"].thinking_format.value_or(""), "openrouter");
+  const auto model = config.providers["minimax"].models.find("MiniMax-M3");
+  ASSERT_NE(model, config.providers["minimax"].models.end());
+  ASSERT_TRUE(model->second.reasoning.has_value());
+  EXPECT_FALSE(*model->second.reasoning);
+  EXPECT_EQ(model->second.compat.thinking_format.value_or(""), "qwen");
+  EXPECT_EQ(model->second.compat.max_tokens_field.value_or(""), "max_completion_tokens");
+  ASSERT_TRUE(model->second.compat.supports_usage_in_streaming.has_value());
+  EXPECT_TRUE(*model->second.compat.supports_usage_in_streaming);
+  ASSERT_TRUE(model->second.compat.supports_reasoning_effort.has_value());
+  EXPECT_FALSE(*model->second.compat.supports_reasoning_effort);
+  EXPECT_EQ(model->second.thinking_level_map.at("high").value_or(""), "HIGH");
+  ASSERT_TRUE(model->second.thinking_level_map.count("off"));
+  EXPECT_FALSE(model->second.thinking_level_map.at("off").has_value());
   // Built-in providers stay available.
   EXPECT_EQ(config.providers.count("minimax-anthropic"), 1u);
 }
@@ -225,6 +260,9 @@ TEST(ModelResolverTest, BuildsModelConfigFromProviderSettings) {
   Config config = DefaultConfig();
   config.providers["minimax"].base_url = "https://proxy.invalid/v1";
   config.providers["minimax"].api_key = "k";
+  config.providers["minimax"].max_tokens_field = "max_tokens";
+  config.providers["minimax"].supports_usage_in_streaming = false;
+  config.providers["minimax"].supports_reasoning_effort = true;
   agent_runtime::ModelReference reference{"minimax", "MiniMax-M3.1-Flash", ""};
   agent_runtime::ModelResolution resolution;
   std::string error;
@@ -233,6 +271,43 @@ TEST(ModelResolverTest, BuildsModelConfigFromProviderSettings) {
   EXPECT_EQ(resolution.model.base_url, "https://proxy.invalid/v1");
   EXPECT_EQ(resolution.model.api_key, "k");
   EXPECT_EQ(resolution.model.max_tokens, 128000);
+  EXPECT_EQ(resolution.model.max_tokens_field.value_or(""), "max_tokens");
+  ASSERT_TRUE(resolution.model.supports_usage_in_streaming.has_value());
+  EXPECT_FALSE(*resolution.model.supports_usage_in_streaming);
+  ASSERT_TRUE(resolution.model.supports_reasoning_effort.has_value());
+  EXPECT_TRUE(*resolution.model.supports_reasoning_effort);
+}
+
+TEST(ModelResolverTest, PerModelCompatOverridesProviderCompat) {
+  Config config = DefaultConfig();
+  config.providers["minimax"].max_tokens_field = "max_tokens";
+  config.providers["minimax"].supports_usage_in_streaming = false;
+  config.providers["minimax"].supports_reasoning_effort = false;
+  config.providers["minimax"].thinking_format = "openrouter";
+  ModelConfigOverrides& override =
+      config.providers["minimax"].models["MiniMax-M3.1-Flash"];
+  override.reasoning = false;
+  override.compat.max_tokens_field = "max_completion_tokens";
+  override.compat.supports_usage_in_streaming = true;
+  override.compat.supports_reasoning_effort = true;
+  override.compat.thinking_format = "qwen";
+  override.thinking_level_map["high"] = "HIGH";
+  override.thinking_level_map["off"] = std::nullopt;
+
+  agent_runtime::ModelReference reference{"minimax", "MiniMax-M3.1-Flash", ""};
+  agent_runtime::ModelResolution resolution;
+  std::string error;
+  ASSERT_TRUE(agent_runtime::ResolveModelConfig(config, reference, 0, resolution, error)) << error;
+  EXPECT_FALSE(resolution.model.reasoning);
+  EXPECT_EQ(resolution.model.max_tokens_field.value_or(""), "max_completion_tokens");
+  ASSERT_TRUE(resolution.model.supports_usage_in_streaming.has_value());
+  EXPECT_TRUE(*resolution.model.supports_usage_in_streaming);
+  ASSERT_TRUE(resolution.model.supports_reasoning_effort.has_value());
+  EXPECT_TRUE(*resolution.model.supports_reasoning_effort);
+  EXPECT_EQ(resolution.model.thinking_format.value_or(""), "qwen");
+  EXPECT_EQ(resolution.model.thinking_level_map.at("high").value_or(""), "HIGH");
+  ASSERT_TRUE(resolution.model.thinking_level_map.count("off"));
+  EXPECT_FALSE(resolution.model.thinking_level_map.at("off").has_value());
 }
 
 TEST(ModelResolverTest, ValidatesEffortAgainstTheRoster) {

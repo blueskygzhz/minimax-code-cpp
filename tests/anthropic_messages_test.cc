@@ -110,6 +110,41 @@ TEST(AnthropicMessagesStreamTest, TruncatedStreamIsAnError) {
   EXPECT_EQ(message.stop_reason, StopReason::kError);
 }
 
+TEST(AnthropicMessagesStreamTest, CapturesAllInitialUsageWhenStreamEndsEarly) {
+  const AssistantMessage message = Feed({
+      {"message_start",
+       "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,"
+       "\"output_tokens\":2,\"cache_read_input_tokens\":3,"
+       "\"cache_creation_input_tokens\":4}}}"},
+  });
+  EXPECT_EQ(message.stop_reason, StopReason::kError);
+  EXPECT_EQ(message.usage.input, 10);
+  EXPECT_EQ(message.usage.output, 2);
+  EXPECT_EQ(message.usage.cache_read, 3);
+  EXPECT_EQ(message.usage.cache_write, 4);
+  EXPECT_EQ(message.usage.total_tokens, 19);
+}
+
+TEST(AnthropicMessagesStreamTest, MessageDeltaUpdatesPresentUsageFieldsOnly) {
+  const AssistantMessage message = Feed({
+      {"message_start",
+       "{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,"
+       "\"output_tokens\":2,\"cache_read_input_tokens\":1,"
+       "\"cache_creation_input_tokens\":3}}}"},
+      {"message_delta",
+       "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},"
+       "\"usage\":{\"input_tokens\":8,\"output_tokens\":4,"
+       "\"cache_read_input_tokens\":null,\"cache_creation_input_tokens\":5}}"},
+      {"message_stop", "{\"type\":\"message_stop\"}"},
+  });
+  EXPECT_EQ(message.stop_reason, StopReason::kStop);
+  EXPECT_EQ(message.usage.input, 8);
+  EXPECT_EQ(message.usage.output, 4);
+  EXPECT_EQ(message.usage.cache_read, 1);
+  EXPECT_EQ(message.usage.cache_write, 5);
+  EXPECT_EQ(message.usage.total_tokens, 18);
+}
+
 TEST(AnthropicMessagesStreamTest, RefusalIsAnError) {
   AssistantMessage message = Feed({
       {"message_start", "{\"type\":\"message_start\"}"},
@@ -166,6 +201,22 @@ TEST(AnthropicMessagesBodyTest, ReplaysThinkingSignaturesAndOpaqueRedactedThinki
                               {"signature", "signature"}}));
   EXPECT_EQ(content[1], json({{"type", "redacted_thinking"}, {"data", "opaque"}}));
   EXPECT_EQ(content[2], json({{"type", "text"}, {"text", "legacy unsigned thinking"}}));
+}
+
+TEST(AnthropicMessagesBodyTest, EmptyThinkingSignaturesFallBackToText) {
+  Context context;
+  AssistantMessage assistant;
+  assistant.content.push_back(ThinkingBlock{"reason without signature", std::string(), false});
+  assistant.content.push_back(ThinkingBlock{"whitespace signature", std::string("  \t"), false});
+  assistant.content.push_back(ThinkingBlock{"  \n", std::nullopt, false});
+  assistant.content.push_back(TextBlock{" \t\n"});
+  context.messages.push_back(assistant);
+
+  const json body = BuildAnthropicMessagesBody(TestModel(), context);
+  const json& content = body["messages"][0]["content"];
+  ASSERT_EQ(content.size(), 2u);
+  EXPECT_EQ(content[0], json({{"type", "text"}, {"text", "reason without signature"}}));
+  EXPECT_EQ(content[1], json({{"type", "text"}, {"text", "whitespace signature"}}));
 }
 
 TEST(AnthropicMessagesBodyTest, RejectsRedactedThinkingWithoutOpaquePayload) {

@@ -11,6 +11,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include "acp/protocol.h"
 #include "acp/server.h"
 #include "config/config.h"
 #include "config/data_dir.h"
@@ -87,6 +88,13 @@ class AcpServerTest : public ::testing::Test {
     for (const std::string& text : texts) replies_->push_back(Reply(text));
     user_texts_ = std::make_shared<std::vector<std::string>>();
     reply_delay_ = delay;
+    config_.providers["minimax"].api_key = "test-key";
+  }
+
+  void UseScriptedMessages(const std::vector<AssistantMessage>& messages) {
+    replies_ = std::make_shared<std::deque<AssistantMessage>>(messages.begin(), messages.end());
+    user_texts_ = std::make_shared<std::vector<std::string>>();
+    reply_delay_ = std::chrono::milliseconds(0);
     config_.providers["minimax"].api_key = "test-key";
   }
 
@@ -170,6 +178,42 @@ class AcpServerTest : public ::testing::Test {
   std::chrono::milliseconds reply_delay_{0};
 };
 
+TEST(AcpProtocolTest, MapsToolKindsLikeTheTuiProjector) {
+  EXPECT_EQ(ToolKind("read_file"), "read");
+  EXPECT_EQ(ToolKind("write_file"), "edit");
+  EXPECT_EQ(ToolKind("delete_file"), "delete");
+  EXPECT_EQ(ToolKind("move_file"), "move");
+  EXPECT_EQ(ToolKind("fetch_url"), "fetch");
+  EXPECT_EQ(ToolKind("think"), "think");
+}
+
+TEST(AcpProtocolTest, PermissionRequestUsesDescriptionOptionsAndAbsoluteLocations) {
+  const nlohmann::json input{{"path", "/tmp/first.txt"},
+                             {"filePath", "relative.txt"},
+                             {"file_path", "/tmp/second.txt"},
+                             {"other", "not-a-path"}};
+  const nlohmann::json without_always = PermissionRequestParams(
+      "session-1", "permission-1", "delete_file", "Remove the selected file", input, false);
+  const nlohmann::json& tool_call = without_always["toolCall"];
+  EXPECT_EQ(tool_call["title"], "Remove the selected file");
+  EXPECT_EQ(tool_call["name"], "delete_file");
+  EXPECT_EQ(tool_call["kind"], "delete");
+  ASSERT_EQ(tool_call["locations"].size(), 2u);
+  EXPECT_EQ(tool_call["locations"][0]["path"], "/tmp/first.txt");
+  EXPECT_EQ(tool_call["locations"][1]["path"], "/tmp/second.txt");
+  ASSERT_EQ(without_always["options"].size(), 2u);
+  EXPECT_EQ(without_always["options"][0]["optionId"], "allow-once");
+  EXPECT_EQ(without_always["options"][1]["optionId"], "deny");
+
+  const nlohmann::json with_always = PermissionRequestParams(
+      "session-1", "permission-2", "move_file", "Move the selected file", input, true);
+  ASSERT_EQ(with_always["options"].size(), 3u);
+  EXPECT_EQ(with_always["options"][0]["optionId"], "allow-once");
+  EXPECT_EQ(with_always["options"][1]["optionId"], "allow-always");
+  EXPECT_EQ(with_always["options"][2]["optionId"], "deny");
+  EXPECT_EQ(with_always["toolCall"]["kind"], "move");
+}
+
 TEST_F(AcpServerTest, ParseErrorRespondsWithNullIdAndNotificationGetsNoReply) {
   const std::vector<nlohmann::json> messages =
       Serve({"not-json", R"({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})"});
@@ -227,6 +271,103 @@ TEST_F(AcpServerTest, SessionListReportsTheCreatedSession) {
   ASSERT_TRUE(response.contains("result")) << response.dump();
   ASSERT_EQ(response["result"]["sessions"].size(), 1u);
   EXPECT_EQ(response["result"]["sessions"][0]["cwd"], cwd);
+}
+
+TEST_F(AcpServerTest, SessionListFiltersInternalAndInvalidSessionsAndPaginates) {
+  const std::string cwd = (root_ / "workspace").string();
+  std::string error;
+  auto create_metadata = [this, &error](const std::string& id, const std::string& workspace,
+                                        protocol::SessionKind kind, const std::string& agent,
+                                        std::int64_t updated_at) {
+    protocol::SessionMetadata metadata;
+    metadata.session_id = id;
+    metadata.workspace_dir = workspace;
+    metadata.agent_name = agent;
+    metadata.kind = kind;
+    metadata.created_at_ms = updated_at - 1;
+    metadata.updated_at_ms = updated_at;
+    EXPECT_TRUE(store_->Create(metadata, error)) << error;
+  };
+  create_metadata("list-new", cwd, protocol::SessionKind::kConversation, "MiniMax Code", 300);
+  create_metadata("list-old", cwd, protocol::SessionKind::kConversation, "MiniMax Code", 200);
+  create_metadata("list-task", cwd, protocol::SessionKind::kTask, "worker", 500);
+  create_metadata("list-builtin", cwd, protocol::SessionKind::kConversation, "explore", 400);
+  create_metadata("list-relative", "relative/workspace", protocol::SessionKind::kConversation,
+                  "MiniMax Code", 600);
+
+  const std::string first_page =
+      R"({"jsonrpc":"2.0","id":1,"method":"session/list","params":{"limit":1}})";
+  const nlohmann::json first = Response(Serve({first_page}), 1);
+  ASSERT_TRUE(first.contains("result")) << first.dump();
+  ASSERT_EQ(first["result"]["sessions"].size(), 1u);
+  EXPECT_EQ(first["result"]["sessions"][0]["sessionId"], "list-new");
+  EXPECT_EQ(first["result"]["sessions"][0]["updatedAt"], "1970-01-01T00:00:00.300Z");
+  ASSERT_TRUE(first["result"].contains("nextCursor"));
+  EXPECT_EQ(first["result"]["nextCursor"], "list-new");
+
+  const std::string second_page =
+      R"({"jsonrpc":"2.0","id":2,"method":"session/list","params":{"limit":1,"cursor":"list-new"}})";
+  const nlohmann::json second = Response(Serve({second_page}), 2);
+  ASSERT_TRUE(second.contains("result")) << second.dump();
+  ASSERT_EQ(second["result"]["sessions"].size(), 1u);
+  EXPECT_EQ(second["result"]["sessions"][0]["sessionId"], "list-old");
+  EXPECT_FALSE(second["result"].contains("nextCursor"));
+
+  const nlohmann::json bad_cwd = Response(
+      Serve({R"({"jsonrpc":"2.0","id":3,"method":"session/list","params":{"cwd":"relative"}})"}),
+      3);
+  ASSERT_TRUE(bad_cwd.contains("error")) << bad_cwd.dump();
+  EXPECT_EQ(bad_cwd["error"]["code"], kInvalidParams);
+
+  const nlohmann::json cwd_filter = Response(
+      Serve({R"({"jsonrpc":"2.0","id":4,"method":"session/list","params":{"cwd":")" +
+             cwd + R"(","limit":10}})"}),
+      4);
+  ASSERT_TRUE(cwd_filter.contains("result")) << cwd_filter.dump();
+  ASSERT_EQ(cwd_filter["result"]["sessions"].size(), 2u);
+  EXPECT_EQ(cwd_filter["result"]["sessions"][0]["sessionId"], "list-new");
+  EXPECT_EQ(cwd_filter["result"]["sessions"][1]["sessionId"], "list-old");
+
+  const std::string internal_load =
+      R"({"jsonrpc":"2.0","id":5,"method":"session/load","params":{"sessionId":"list-task","cwd":")" +
+      cwd + R"("}})";
+  const nlohmann::json refused_internal = Response(Serve({internal_load}), 5);
+  ASSERT_TRUE(refused_internal.contains("error")) << refused_internal.dump();
+  EXPECT_EQ(refused_internal["error"]["code"], kInvalidParams);
+}
+
+TEST_F(AcpServerTest, SessionLoadAndResumeRejectCwdMismatchAndAdditionalDirectories) {
+  const std::string cwd = (root_ / "workspace").string();
+  const std::string session_id = NewSession(cwd);
+  ASSERT_FALSE(session_id.empty());
+
+  const std::string wrong_load =
+      R"({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":")" +
+      session_id + R"(","cwd":")" + (root_ / "other").string() + R"("}})";
+  const nlohmann::json load_mismatch = Response(Serve({wrong_load}), 2);
+  ASSERT_TRUE(load_mismatch.contains("error")) << load_mismatch.dump();
+  EXPECT_EQ(load_mismatch["error"]["code"], kInvalidParams);
+
+  const std::string extra_load =
+      R"({"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":")" +
+      session_id + R"(","cwd":")" + cwd + R"(","additionalDirectories":["/tmp"]}})";
+  const nlohmann::json load_extra = Response(Serve({extra_load}), 3);
+  ASSERT_TRUE(load_extra.contains("error")) << load_extra.dump();
+  EXPECT_EQ(load_extra["error"]["code"], kInvalidParams);
+
+  const std::string wrong_resume =
+      R"({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":")" +
+      session_id + R"(","cwd":"relative"}})";
+  const nlohmann::json resume_mismatch = Response(Serve({wrong_resume}), 4);
+  ASSERT_TRUE(resume_mismatch.contains("error")) << resume_mismatch.dump();
+  EXPECT_EQ(resume_mismatch["error"]["code"], kInvalidParams);
+
+  const std::string extra_resume =
+      R"({"jsonrpc":"2.0","id":5,"method":"session/resume","params":{"sessionId":")" +
+      session_id + R"(","cwd":")" + cwd + R"(","additionalDirectories":["/tmp"]}})";
+  const nlohmann::json resume_extra = Response(Serve({extra_resume}), 5);
+  ASSERT_TRUE(resume_extra.contains("error")) << resume_extra.dump();
+  EXPECT_EQ(resume_extra["error"]["code"], kInvalidParams);
 }
 
 TEST_F(AcpServerTest, SessionCloseReportsResourceNotFoundAfterAttachmentIsClosed) {
@@ -320,6 +461,58 @@ TEST_F(AcpServerTest, PromptRuntimeFailureRespondsWithInternalError) {
                 "MiniMax Code Runtime failed"),
             std::string::npos);
   EXPECT_FALSE(response.contains("result"));
+}
+
+TEST_F(AcpServerTest, PromptUpdatesUseProviderToolCallIds) {
+  const std::string cwd = (root_ / "workspace").string();
+  const fs::path first_file = root_ / "workspace" / "first.txt";
+  const fs::path second_file = root_ / "workspace" / "second.txt";
+  {
+    std::ofstream first(first_file);
+    std::ofstream second(second_file);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    first << "first result\n";
+    second << "second result\n";
+  }
+
+  config_.permission = protocol::PermissionMode::kFull;
+  AssistantMessage calls;
+  calls.content.push_back(agent_runtime::ToolCallBlock{
+      "provider-call-alpha", "read", nlohmann::json{{"path", first_file.string()}}});
+  calls.content.push_back(agent_runtime::ToolCallBlock{
+      "provider-call-beta", "read", nlohmann::json{{"path", second_file.string()}}});
+  calls.stop_reason = StopReason::kToolUse;
+  UseScriptedMessages({calls, Reply("finished")});
+
+  const nlohmann::json created = Response(
+      Serve({R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")" +
+             cwd + R"("}})"}),
+      1);
+  ASSERT_TRUE(created.contains("result")) << created.dump();
+  const std::string session_id = created["result"]["sessionId"].get<std::string>();
+  const std::string prompt = R"({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":")" +
+                             session_id +
+                             R"(","prompt":[{"type":"text","text":"read both files"}]}})";
+  const std::vector<nlohmann::json> messages = Serve({prompt});
+  ASSERT_TRUE(Response(messages, 2).contains("result")) << nlohmann::json(messages).dump();
+
+  std::map<std::string, std::string> starts;
+  std::map<std::string, std::string> results;
+  for (const nlohmann::json& notification : Notifications(messages, "session/update")) {
+    const nlohmann::json& update = notification["params"]["update"];
+    const std::string type = update.value("sessionUpdate", std::string());
+    const std::string id = update.value("toolCallId", std::string());
+    if (type == "tool_call") starts[id] = update["rawInput"].value("path", std::string());
+    if (type == "tool_call_update") {
+      results[id] = update["rawOutput"].value("text", std::string());
+    }
+  }
+  EXPECT_EQ(starts["provider-call-alpha"], first_file.string());
+  EXPECT_EQ(starts["provider-call-beta"], second_file.string());
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_NE(results["provider-call-alpha"].find("first result"), std::string::npos);
+  EXPECT_NE(results["provider-call-beta"].find("second result"), std::string::npos);
 }
 
 TEST_F(AcpServerTest, InitializeAdvertisesTheExtensionSurface) {
@@ -540,6 +733,164 @@ TEST_F(AcpServerTest, ForkCopiesTheLedgerIntoABranch) {
   EXPECT_EQ(Response(Serve({extra}), 3)["error"]["code"], kInvalidParams);
 }
 
+TEST_F(AcpServerTest, SessionLoadReplaysCompleteTextThinkingAndToolHistory) {
+  const std::string cwd = (root_ / "workspace").string();
+  const std::string session_id = NewSession(cwd);
+  ASSERT_FALSE(session_id.empty());
+  protocol::SessionMetadata metadata;
+  std::string error;
+  ASSERT_TRUE(store_->Load(session_id, metadata, error)) << error;
+
+  std::vector<agent_runtime::Message> history;
+  for (int index = 0; index < 105; ++index) {
+    history.push_back(agent_runtime::UserMessage{"history message " + std::to_string(index), index});
+  }
+  AssistantMessage assistant;
+  assistant.content.push_back(TextBlock{"assistant text"});
+  assistant.content.push_back(agent_runtime::ThinkingBlock{"visible thought", std::nullopt, false});
+  assistant.content.push_back(agent_runtime::ToolCallBlock{
+      "tool-call-1", "bash", nlohmann::json{{"command", "printf hello"}}});
+  agent_runtime::ThinkingBlock redacted;
+  redacted.thinking = "must not be disclosed";
+  redacted.thinking_signature = "opaque-thinking-payload";
+  redacted.redacted = true;
+  assistant.content.push_back(redacted);
+  history.push_back(assistant);
+  history.push_back(agent_runtime::ToolResultMessage{"tool-call-1", "bash", "tool output", false,
+                                                    200});
+  history.push_back(Reply("tail history marker"));
+  ASSERT_TRUE(store_->AppendLedger(metadata, history, error)) << error;
+
+  const std::string load = R"({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":")" +
+                           session_id + R"(","cwd":")" + cwd + R"("}})";
+  const std::vector<nlohmann::json> messages = Serve({load});
+  const nlohmann::json response = Response(messages, 1);
+  ASSERT_TRUE(response.contains("result")) << response.dump();
+
+  int replayed_users = 0;
+  bool saw_oldest = false;
+  bool saw_latest = false;
+  bool saw_assistant_text = false;
+  bool saw_thinking = false;
+  bool saw_tool_call = false;
+  bool saw_tool_result = false;
+  bool saw_tail = false;
+  bool saw_redacted_notice = false;
+  bool leaked_redacted_text = false;
+  for (const nlohmann::json& notification : Notifications(messages, "session/update")) {
+    const nlohmann::json& update = notification["params"]["update"];
+    const std::string type = update.value("sessionUpdate", std::string());
+    const std::string text = update.contains("content") && update["content"].is_object()
+                                 ? update["content"].value("text", std::string())
+                                 : std::string();
+    if (type == "user_message_chunk") {
+      ++replayed_users;
+      if (text == "history message 0") saw_oldest = true;
+      if (text == "history message 104") saw_latest = true;
+    } else if (type == "agent_message_chunk") {
+      saw_assistant_text = saw_assistant_text || text == "assistant text";
+      saw_tail = saw_tail || text == "tail history marker";
+      saw_redacted_notice = saw_redacted_notice || text.find("redacted thinking omitted") != std::string::npos;
+      leaked_redacted_text = leaked_redacted_text || text == "must not be disclosed";
+    } else if (type == "agent_thought_chunk") {
+      saw_thinking = saw_thinking || text == "visible thought";
+      leaked_redacted_text = leaked_redacted_text || text == "must not be disclosed";
+    } else if (type == "tool_call") {
+      saw_tool_call = update.value("toolCallId", std::string()) == "tool-call-1" &&
+                      update.value("name", std::string()) == "bash" &&
+                      update["rawInput"]["command"] == "printf hello";
+    } else if (type == "tool_call_update") {
+      saw_tool_result = update.value("toolCallId", std::string()) == "tool-call-1" &&
+                        update.value("status", std::string()) == "completed" &&
+                        update["rawOutput"].value("text", std::string()) == "tool output";
+    }
+  }
+  EXPECT_EQ(replayed_users, 105);
+  EXPECT_TRUE(saw_oldest);
+  EXPECT_TRUE(saw_latest);
+  EXPECT_TRUE(saw_assistant_text);
+  EXPECT_TRUE(saw_thinking);
+  EXPECT_TRUE(saw_tool_call);
+  EXPECT_TRUE(saw_tool_result);
+  EXPECT_TRUE(saw_tail);
+  EXPECT_TRUE(saw_redacted_notice);
+  EXPECT_FALSE(leaked_redacted_text);
+}
+
+TEST_F(AcpServerTest, SessionLoadPairsToolResultsByCallIdWhenResultsAreOutOfOrder) {
+  const std::string cwd = (root_ / "workspace").string();
+  const std::string session_id = NewSession(cwd);
+  ASSERT_FALSE(session_id.empty());
+  protocol::SessionMetadata metadata;
+  std::string error;
+  ASSERT_TRUE(store_->Load(session_id, metadata, error)) << error;
+
+  AssistantMessage calls;
+  calls.content.push_back(agent_runtime::ToolCallBlock{
+      "call-alpha", "read", nlohmann::json{{"path", "/tmp/alpha.txt"}}});
+  calls.content.push_back(agent_runtime::ToolCallBlock{
+      "call-beta", "read", nlohmann::json{{"path", "/tmp/beta.txt"}}});
+  const std::vector<agent_runtime::Message> history{
+      calls,
+      agent_runtime::ToolResultMessage{"call-beta", "read", "result beta", false, 2},
+      agent_runtime::ToolResultMessage{"call-alpha", "read", "result alpha", false, 3}};
+  ASSERT_TRUE(store_->AppendLedger(metadata, history, error)) << error;
+
+  const std::string load =
+      R"({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":")" +
+      session_id + R"(","cwd":")" + cwd + R"("}})";
+  const std::vector<nlohmann::json> messages = Serve({load});
+  ASSERT_TRUE(Response(messages, 1).contains("result")) << nlohmann::json(messages).dump();
+
+  std::vector<std::pair<std::string, std::string>> results;
+  for (const nlohmann::json& notification : Notifications(messages, "session/update")) {
+    const nlohmann::json& update = notification["params"]["update"];
+    if (update.value("sessionUpdate", std::string()) != "tool_call_update") continue;
+    results.emplace_back(update.value("toolCallId", std::string()),
+                         update["rawOutput"].value("text", std::string()));
+  }
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(results[0], std::make_pair(std::string("call-beta"), std::string("result beta")));
+  EXPECT_EQ(results[1], std::make_pair(std::string("call-alpha"), std::string("result alpha")));
+}
+
+TEST_F(AcpServerTest, SessionLoadReportsUnsupportedPersistedContentInsteadOfDroppingIt) {
+  const std::string cwd = (root_ / "workspace").string();
+  protocol::SessionMetadata metadata;
+  metadata.session_id = "unsupported-content-session";
+  metadata.workspace_dir = cwd;
+  metadata.created_at_ms = agent_runtime::NowMillis();
+  metadata.updated_at_ms = metadata.created_at_ms;
+  std::string error;
+  ASSERT_TRUE(store_->Create(metadata, error)) << error;
+  {
+    std::ofstream out(store_->PathsFor(metadata).ledger, std::ios::binary);
+    ASSERT_TRUE(out);
+    const nlohmann::json unsupported{{"id", "unsupported"},
+                                     {"role", "assistant"},
+                                     {"content", nlohmann::json::array(
+                                                     {nlohmann::json{{"type", "image"},
+                                                                     {"url", "file"}}})},
+                                     {"api", "test"},
+                                     {"model", "test"},
+                                     {"usage", nlohmann::json::object()},
+                                     {"stopReason", "stop"},
+                                     {"timestamp", 1}};
+    out << unsupported.dump() << "\n";
+  }
+
+  const std::string load = R"({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"unsupported-content-session","cwd":")" +
+                           cwd + R"("}})";
+  const std::vector<nlohmann::json> messages = Serve({load});
+  const nlohmann::json response = Response(messages, 1);
+  ASSERT_TRUE(response.contains("error")) << response.dump();
+  EXPECT_EQ(response["error"]["code"], kInternalError);
+  EXPECT_NE(response["error"]["message"].get<std::string>().find(
+                "invalid canonical ledger record"),
+            std::string::npos);
+  EXPECT_TRUE(Notifications(messages, "session/update").empty());
+}
+
 TEST_F(AcpServerTest, HistoryReadFailuresReturnRpcErrorsAcrossSessionEndpoints) {
   const std::string cwd = (root_ / "workspace").string();
   protocol::SessionMetadata source;
@@ -584,7 +935,8 @@ TEST_F(AcpServerTest, HistoryReadFailuresReturnRpcErrorsAcrossSessionEndpoints) 
         << response.dump();
   };
   expect_history_error(
-      R"({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"history-error-root"}})",
+      R"({"jsonrpc":"2.0","id":1,"method":"session/load","params":{"sessionId":"history-error-root","cwd":")" +
+          cwd + R"("}})",
       1);
   expect_history_error(
       R"({"jsonrpc":"2.0","id":2,"method":"session/fork","params":{"sessionId":"history-error-root"}})",

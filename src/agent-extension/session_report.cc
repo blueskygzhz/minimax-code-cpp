@@ -15,6 +15,14 @@ AgentExtension SessionReportExtension(SessionReportExtensionOptions options) {
       [reports, report_failure](ExtensionApi& api) {
         api.OnLlmCallPrepared([reports, report_failure](const LlmCallPrepared& input) {
           // Neither evidence IO nor its diagnostics may interrupt a provider call.
+          const auto report = [&report_failure, &input](const std::string& message) {
+            if (!report_failure) return;
+            try {
+              report_failure(input.turn.session_id,
+                             std::string("session_llm_call_evidence_failed:") + message);
+            } catch (...) {
+            }
+          };
           try {
             if (reports == nullptr) return;
             session_report::LlmCallEnvelope envelope;
@@ -30,14 +38,13 @@ AgentExtension SessionReportExtension(SessionReportExtensionOptions options) {
                   session_report::ToolEnvelope{spec.name, spec.description, spec.parameters});
             }
             std::string error;
-            reports->WriteCurrent(envelope, error);
-          } catch (const std::exception& error) {
-            if (!report_failure) return;
-            try {
-              report_failure(input.turn.session_id,
-                             std::string("session_llm_call_evidence_failed:") + error.what());
-            } catch (...) {
+            if (!reports->WriteCurrent(envelope, error)) {
+              report(error.empty() ? "write_current_failed" : error);
             }
+          } catch (const std::exception& error) {
+            report(error.what());
+          } catch (...) {
+            report("unknown_error");
           }
         });
       }};

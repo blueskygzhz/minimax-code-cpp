@@ -15,12 +15,28 @@
 
 namespace mcode::config {
 
-struct ProviderConfig {
+// Provider and per-model OpenAI-compatible request overrides.
+struct OpenAICompatOverrides {
+  std::optional<std::string> max_tokens_field;
+  std::optional<bool> supports_usage_in_streaming;
+  std::optional<bool> supports_reasoning_effort;
+  std::optional<std::string> thinking_format;
+};
+
+struct ModelConfigOverrides {
+  std::optional<bool> reasoning;
+  OpenAICompatOverrides compat;
+  std::map<std::string, std::optional<std::string>> thinking_level_map;
+};
+
+struct ProviderConfig : OpenAICompatOverrides {
   std::string id;
   std::string api = "openai-completions";
   std::string base_url;
   std::string api_key;
   std::string api_key_env;
+  // Direct inherited compat fields remain available for existing callers.
+  std::map<std::string, ModelConfigOverrides> models;
 };
 
 struct HookConfig {

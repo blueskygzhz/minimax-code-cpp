@@ -2,8 +2,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cctype>
+#include <ctime>
 #include <fstream>
+#include <iomanip>
 #include <set>
+#include <sstream>
 #include <thread>
 
 #include "acp/protocol.h"
@@ -60,6 +64,57 @@ agent_runtime::ModelReference DefaultReference(const config::Config& config) {
 std::string PromptText(const nlohmann::json& params, std::vector<std::string>& unsupported) {
   if (!params.is_object()) return "";
   return DecodePrompt(params.value("prompt", nlohmann::json()), unsupported);
+}
+
+void RejectAdditionalDirectories(const nlohmann::json& params) {
+  if (!params.is_object() || !params.contains("additionalDirectories") ||
+      params["additionalDirectories"].is_null()) {
+    return;
+  }
+  const nlohmann::json& directories = params["additionalDirectories"];
+  if (!directories.is_array() || !directories.empty()) {
+    throw RpcError::InvalidParams("Additional directories are not supported by MiniMax Code ACP.");
+  }
+}
+
+std::optional<std::string> ComparableAbsolutePath(const std::string& value) {
+  const fs::path path(value);
+  if (value.empty() || !path.is_absolute()) return std::nullopt;
+  std::string normalized = path.lexically_normal().string();
+#ifdef _WIN32
+  std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+#endif
+  return normalized;
+}
+
+bool IsInternalSubagentSession(const protocol::SessionMetadata& metadata) {
+  if (metadata.kind == protocol::SessionKind::kTask) return true;
+  std::string agent_name = shared::Trim(metadata.agent_name);
+  std::transform(agent_name.begin(), agent_name.end(), agent_name.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  return agent_name == "explore" || agent_name == "worker" || agent_name == "verifier";
+}
+
+std::string IsoTimestamp(std::int64_t milliseconds) {
+  using namespace std::chrono;
+  const std::chrono::milliseconds since_epoch(milliseconds);
+  const seconds whole_seconds = floor<seconds>(since_epoch);
+  const std::time_t raw_time = static_cast<std::time_t>(whole_seconds.count());
+  std::tm utc{};
+#ifdef _WIN32
+  if (gmtime_s(&utc, &raw_time) != 0) return {};
+#else
+  if (gmtime_r(&raw_time, &utc) == nullptr) return {};
+#endif
+  const auto millis =
+      duration_cast<std::chrono::milliseconds>(since_epoch - whole_seconds).count();
+  std::ostringstream formatted;
+  formatted << std::put_time(&utc, "%Y-%m-%dT%H:%M:%S") << '.' << std::setw(3)
+            << std::setfill('0') << millis << 'Z';
+  return formatted.str();
 }
 
 const char* StopReasonFor(const app::RunOutcome& outcome) {
@@ -502,7 +557,11 @@ nlohmann::json Server::SessionNew(const nlohmann::json& params) {
 }
 
 nlohmann::json Server::SessionLoad(const nlohmann::json& params, bool replay) {
-  const std::string session_id = params.value("sessionId", std::string());
+  RejectAdditionalDirectories(params);
+  if (!params.is_object() || !params.contains("sessionId") || !params["sessionId"].is_string()) {
+    throw RpcError::InvalidParams("sessionId is required.");
+  }
+  const std::string session_id = params["sessionId"].get<std::string>();
   if (session_id.empty()) throw RpcError::InvalidParams("sessionId is required.");
 
   protocol::SessionMetadata metadata;
@@ -510,17 +569,29 @@ nlohmann::json Server::SessionLoad(const nlohmann::json& params, bool replay) {
   if (!store_.Load(session_id, metadata, error)) {
     throw RpcError::ResourceNotFound("Session " + session_id + " was not found.");
   }
-  std::vector<agent_runtime::Message> history;
+  if (IsInternalSubagentSession(metadata)) {
+    throw RpcError::InvalidParams("Sub-agent Sessions are internal and cannot be opened.");
+  }
+  if (!params.contains("cwd") || !params["cwd"].is_string()) {
+    throw RpcError::InvalidParams("cwd must be an absolute path matching the Session workspace.");
+  }
+  const std::string cwd = params["cwd"].get<std::string>();
+  const std::optional<std::string> requested_cwd = ComparableAbsolutePath(cwd);
+  const std::optional<std::string> stored_cwd = ComparableAbsolutePath(metadata.workspace_dir);
+  if (!requested_cwd || !stored_cwd || *requested_cwd != *stored_cwd) {
+    throw RpcError::InvalidParams("Requested cwd does not match the persisted session workspace: " +
+                                  cwd + ".");
+  }
+
+  std::vector<app::LedgerEntry> history;
   if (replay) {
-    // Validate the history before attaching the Session or replaying partial updates.
+    // Validate the complete ledger before attaching the Session or replaying partial updates.
     error.clear();
-    history = store_.LoadLedger(metadata, error);
+    history = store_.LoadLedgerEntries(metadata, error);
     if (!error.empty()) {
       throw RpcError::Internal("cannot load Session history: " + error);
     }
   }
-  const std::string cwd = params.value("cwd", std::string());
-  if (!cwd.empty()) metadata.workspace_dir = fs::path(cwd).lexically_normal().string();
 
   std::shared_ptr<SessionState> session = SessionStateFor(metadata);
   {
@@ -532,18 +603,79 @@ nlohmann::json Server::SessionLoad(const nlohmann::json& params, bool replay) {
   }
 
   if (replay) {
-    // The ledger is replayed as message chunks so a loading client sees the
-    // conversation it asked for. Tool calls are not replayed.
-    for (const agent_runtime::Message& message : history) {
+    std::map<const agent_runtime::ToolCallBlock*, std::string> tool_ids_by_call;
+    std::map<std::string, std::string> tool_ids;
+    std::size_t fallback_tool_index = 0;
+    for (const app::LedgerEntry& entry : history) {
+      const auto* assistant = std::get_if<agent_runtime::AssistantMessage>(&entry.message);
+      if (assistant == nullptr) continue;
+      for (const agent_runtime::ContentBlock& block : assistant->content) {
+        const auto* call = std::get_if<agent_runtime::ToolCallBlock>(&block);
+        if (call == nullptr) continue;
+        const std::string tool_id = call->id.empty()
+                                        ? "history-tool-call-" +
+                                              std::to_string(fallback_tool_index++)
+                                        : call->id;
+        tool_ids_by_call[call] = tool_id;
+        if (!call->id.empty()) tool_ids[call->id] = tool_id;
+      }
+    }
+
+    for (const app::LedgerEntry& entry : history) {
+      const agent_runtime::Message& message = entry.message;
       if (const auto* user = std::get_if<agent_runtime::UserMessage>(&message)) {
         if (user->text.rfind("<system-reminder>", 0) == 0) continue;
-        SendUpdate(session_id, nlohmann::json{{"sessionUpdate", "user_message_chunk"},
-                                              {"content", TextContent(user->text)}});
+        nlohmann::json update{{"sessionUpdate", "user_message_chunk"},
+                              {"messageId", entry.id},
+                              {"content", TextContent(user->text)}};
+        SendUpdate(session_id, update);
         continue;
       }
       if (const auto* assistant = std::get_if<agent_runtime::AssistantMessage>(&message)) {
-        const std::string text = agent_runtime::TextOf(*assistant);
-        if (!text.empty()) SendUpdate(session_id, MessageChunk(text));
+        for (const agent_runtime::ContentBlock& block : assistant->content) {
+          if (const auto* text = std::get_if<agent_runtime::TextBlock>(&block)) {
+            if (text->text.empty()) continue;
+            nlohmann::json update = MessageChunk(text->text);
+            update["messageId"] = entry.id;
+            SendUpdate(session_id, update);
+            continue;
+          }
+          if (const auto* thinking = std::get_if<agent_runtime::ThinkingBlock>(&block)) {
+            if (thinking->redacted) {
+              SendUpdate(session_id,
+                         MessageChunk("[Unsupported history content: redacted thinking omitted]"));
+            } else if (!thinking->thinking.empty()) {
+              nlohmann::json update = ThoughtChunk(thinking->thinking);
+              update["messageId"] = entry.id;
+              SendUpdate(session_id, update);
+            }
+            continue;
+          }
+          const auto* call = std::get_if<agent_runtime::ToolCallBlock>(&block);
+          if (call != nullptr) {
+            const auto id = tool_ids_by_call.find(call);
+            const std::string tool_id = id == tool_ids_by_call.end() ? call->id : id->second;
+            if (tool_id.empty()) {
+              SendUpdate(session_id,
+                         MessageChunk("[Unsupported history content: tool call has no id]"));
+            } else {
+              SendUpdate(session_id, ToolCallStart(tool_id, call->name, call->arguments));
+            }
+          }
+        }
+        continue;
+      }
+      if (const auto* result = std::get_if<agent_runtime::ToolResultMessage>(&message)) {
+        const auto id = tool_ids.find(result->tool_call_id);
+        const std::string tool_id =
+            id == tool_ids.end() ? result->tool_call_id : id->second;
+        if (tool_id.empty()) {
+          SendUpdate(session_id,
+                     MessageChunk("[Unsupported history content: tool result has no call id]"));
+        } else {
+          SendUpdate(session_id, ToolCallUpdate(tool_id, result->tool_name, result->text,
+                                                result->is_error));
+        }
       }
     }
   }
@@ -618,25 +750,90 @@ nlohmann::json Server::SessionFork(const nlohmann::json& params) {
 }
 
 nlohmann::json Server::SessionList(const nlohmann::json& params) {
-  std::string error;
   std::size_t limit = 100;
-  if (params.is_object() && params.contains("limit") && params["limit"].is_number_unsigned()) {
-    limit = params["limit"].get<std::size_t>();
-  }
-  const std::string cwd = params.value("cwd", std::string());
-  std::vector<protocol::SessionMetadata> all = store_.List(0, error);
-  nlohmann::json sessions = nlohmann::json::array();
-  for (const protocol::SessionMetadata& metadata : all) {
-    if (!cwd.empty() && metadata.workspace_dir != fs::path(cwd).lexically_normal().string()) {
-      continue;
+  if (params.is_object() && params.contains("limit") && !params["limit"].is_null()) {
+    const nlohmann::json& requested_limit = params["limit"];
+    if (!requested_limit.is_number_integer() || requested_limit.is_boolean()) {
+      throw RpcError::InvalidParams("limit must be a positive integer.");
     }
-    sessions.push_back(nlohmann::json{{"sessionId", metadata.session_id},
-                                      {"cwd", metadata.workspace_dir},
-                                      {"title", metadata.title},
-                                      {"updatedAt", metadata.updated_at_ms}});
-    if (sessions.size() >= limit) break;
+    std::uint64_t value = 0;
+    if (requested_limit.is_number_unsigned()) {
+      value = requested_limit.get<std::uint64_t>();
+    } else {
+      const std::int64_t signed_value = requested_limit.get<std::int64_t>();
+      if (signed_value <= 0) {
+        throw RpcError::InvalidParams("limit must be an integer from 1 to 100000.");
+      }
+      value = static_cast<std::uint64_t>(signed_value);
+    }
+    if (value == 0 || value > 100000) {
+      throw RpcError::InvalidParams("limit must be an integer from 1 to 100000.");
+    }
+    limit = static_cast<std::size_t>(value);
   }
-  return nlohmann::json{{"sessions", sessions}};
+
+  std::string cwd;
+  if (params.is_object() && params.contains("cwd") && !params["cwd"].is_null()) {
+    if (!params["cwd"].is_string()) throw RpcError::InvalidParams("cwd must be a string.");
+    cwd = params["cwd"].get<std::string>();
+  }
+  std::optional<std::string> requested_cwd;
+  if (!cwd.empty()) {
+    requested_cwd = ComparableAbsolutePath(cwd);
+    if (!requested_cwd) {
+      throw RpcError::InvalidParams("Session list cwd must be absolute.");
+    }
+  }
+
+  std::string cursor;
+  if (params.is_object() && params.contains("cursor") && !params["cursor"].is_null()) {
+    if (!params["cursor"].is_string()) throw RpcError::InvalidParams("cursor must be a string.");
+    cursor = params["cursor"].get<std::string>();
+  }
+
+  std::string error;
+  std::vector<protocol::SessionMetadata> all = store_.List(0, error);
+  if (!error.empty()) throw RpcError::Internal("cannot list Sessions: " + error);
+  std::vector<protocol::SessionMetadata> eligible;
+  for (const protocol::SessionMetadata& metadata : all) {
+    if (IsInternalSubagentSession(metadata)) continue;
+    const std::optional<std::string> session_cwd = ComparableAbsolutePath(metadata.workspace_dir);
+    if (!session_cwd) continue;
+    if (requested_cwd && *session_cwd != *requested_cwd) continue;
+    eligible.push_back(metadata);
+  }
+  std::sort(eligible.begin(), eligible.end(),
+            [](const protocol::SessionMetadata& left, const protocol::SessionMetadata& right) {
+              if (left.updated_at_ms != right.updated_at_ms) {
+                return left.updated_at_ms > right.updated_at_ms;
+              }
+              return left.session_id < right.session_id;
+            });
+
+  std::size_t start = 0;
+  if (!cursor.empty()) {
+    const auto anchor = std::find_if(eligible.begin(), eligible.end(), [&cursor](const auto& item) {
+      return item.session_id == cursor;
+    });
+    if (anchor == eligible.end()) return nlohmann::json{{"sessions", nlohmann::json::array()}};
+    start = static_cast<std::size_t>(std::distance(eligible.begin(), anchor)) + 1;
+  }
+
+  nlohmann::json sessions = nlohmann::json::array();
+  const std::size_t end = std::min(eligible.size(), start + limit);
+  for (std::size_t index = start; index < end; ++index) {
+    const protocol::SessionMetadata& metadata = eligible[index];
+    nlohmann::json info{{"sessionId", metadata.session_id}, {"cwd", metadata.workspace_dir}};
+    if (!metadata.title.empty()) info["title"] = metadata.title;
+    const std::string updated_at = IsoTimestamp(metadata.updated_at_ms);
+    if (!updated_at.empty()) info["updatedAt"] = updated_at;
+    sessions.push_back(std::move(info));
+  }
+  nlohmann::json result{{"sessions", sessions}};
+  if (end < eligible.size() && !sessions.empty()) {
+    result["nextCursor"] = eligible[end - 1].session_id;
+  }
+  return result;
 }
 
 nlohmann::json Server::SessionClose(const nlohmann::json& params) {
@@ -752,7 +949,8 @@ app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
       return false;
     }
     std::string denial;
-    if (RequestPermission(session, definition.name, arguments, decision.reason, denial)) {
+    if (RequestPermission(session, definition.name, definition.description, arguments,
+                          decision.reason, denial)) {
       return true;
     }
     deny_reason = denial.empty() ? permission::AskRefusal(decision) : denial;
@@ -772,8 +970,6 @@ app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
     session->state_changed.notify_all();
   };
 
-  const std::string call_prefix = shared::NewUuid().substr(0, 8);
-  int tool_index = 0;
   agent_core::TurnEvents events;
   events.on_text_delta = [this, session](const std::string& delta) {
     SendUpdate(session->session_id, MessageChunk(delta));
@@ -781,18 +977,13 @@ app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
   events.on_thinking_delta = [this, session](const std::string& delta) {
     SendUpdate(session->session_id, ThoughtChunk(delta));
   };
-  events.on_tool_start = [this, session, call_prefix, &tool_index](
-                             const agent_runtime::ToolCallBlock& call) {
-    SendUpdate(session->session_id,
-               ToolCallStart(call_prefix + ":" + std::to_string(tool_index++), call.name,
-                             call.arguments));
+  events.on_tool_start = [this, session](const agent_runtime::ToolCallBlock& call) {
+    SendUpdate(session->session_id, ToolCallStart(call.id, call.name, call.arguments));
   };
-  events.on_tool_end = [this, session, call_prefix, &tool_index](
-                           const agent_runtime::ToolResultMessage& result) {
-    const int index = tool_index > 0 ? tool_index - 1 : 0;
+  events.on_tool_end = [this, session](const agent_runtime::ToolResultMessage& result) {
     SendUpdate(session->session_id,
-               ToolCallUpdate(call_prefix + ":" + std::to_string(index), result.tool_name,
-                              result.text, result.is_error));
+               ToolCallUpdate(result.tool_call_id, result.tool_name, result.text,
+                              result.is_error));
   };
   events.on_warning = [this, session](const std::string& message) {
     SendUpdate(session->session_id, MessageChunk(message));
@@ -1326,12 +1517,13 @@ void Server::StartDelegation() {
       auto it = sessions_.find(session_id);
       if (it != sessions_.end()) session = it->second;
     }
-    if (!session) return;
+    if (!session) return false;
     {
       std::lock_guard<std::mutex> lock(session->state_mutex);
       if (session->prompt_running) session->prompt_stopping = true;
     }
     session->cancel.store(true);
+    return true;
   };
   runner.live_status = [this](const std::string& session_id) {
     return LiveDelegationStatus(session_id);
@@ -1889,8 +2081,10 @@ std::string Server::RootSessionId(const std::string& session_id) const {
 }
 
 bool Server::RequestPermission(const std::shared_ptr<SessionState>& session,
-                               const std::string& tool_name, const nlohmann::json& input,
-                               const std::string& reason, std::string& denial) {
+                               const std::string& tool_name,
+                               const std::string& tool_description,
+                               const nlohmann::json& input, const std::string& reason,
+                               std::string& denial) {
   if (session->always_allowed.find(tool_name) != session->always_allowed.end()) return true;
 
   // A delegated member blocked here reads as waiting, not running.
@@ -1901,24 +2095,13 @@ bool Server::RequestPermission(const std::shared_ptr<SessionState>& session,
   } pending_dec{session->pending_permissions};
 
   const std::string tool_call_id = "permission:" + shared::NewUuid().substr(0, 8);
-  nlohmann::json params{
-      {"sessionId", session->session_id},
-      {"toolCall",
-       {{"toolCallId", tool_call_id},
-        {"title", tool_name},
-        {"kind", ToolKind(tool_name)},
-        {"status", "pending"},
-        {"rawInput", input}}},
-      {"options", nlohmann::json::array(
-                      {nlohmann::json{{"optionId", "allow_once"},
-                                      {"name", "Allow once"},
-                                      {"kind", "allow_once"}},
-                       nlohmann::json{{"optionId", "allow_always"},
-                                      {"name", "Always allow " + tool_name},
-                                      {"kind", "allow_always"}},
-                       nlohmann::json{{"optionId", "reject_once"},
-                                      {"name", "Reject"},
-                                      {"kind", "reject_once"}}})}};
+  // Unlike the TUI's pending-permission event, this ACP authorize contract has
+  // no allowAlwaysSupported field. Fail closed rather than offering a persistent
+  // permission the caller did not explicitly say it supports.
+  constexpr bool allow_always_supported = false;
+  const nlohmann::json params = PermissionRequestParams(
+      session->session_id, tool_call_id, tool_name, tool_description, input,
+      allow_always_supported);
 
   nlohmann::json response;
   RpcError error;
@@ -1932,11 +2115,11 @@ bool Server::RequestPermission(const std::shared_ptr<SessionState>& session,
     return false;
   }
   const std::string option = outcome.value("optionId", std::string());
-  if (option == "allow_always") {
+  if (allow_always_supported && option == "allow-always") {
     session->always_allowed[tool_name] = true;
     return true;
   }
-  if (option == "allow_once") return true;
+  if (option == "allow-once") return true;
   denial = "Permission denied" + (reason.empty() ? std::string() : ": " + reason) + ".";
   return false;
 }

@@ -32,7 +32,7 @@ class ScriptedHost {
       ran.store(true);
       return outcome_;
     };
-    runner.cancel = [](const std::string&) {};
+    runner.cancel = [](const std::string&) { return true; };
     runner.live_status = [](const std::string&) { return std::nullopt; };
     return runner;
   }
@@ -181,7 +181,10 @@ TEST(SubagentTaskToolTest, CancellingTheParentStopsTheChild) {
     outcome.status = child_cancelled.load() ? AgentStatus::kStopped : AgentStatus::kFailed;
     return outcome;
   };
-  runner.cancel = [&child_cancelled](const std::string&) { child_cancelled.store(true); };
+  runner.cancel = [&child_cancelled](const std::string&) {
+    child_cancelled.store(true);
+    return true;
+  };
   runner.live_status = [](const std::string&) { return std::nullopt; };
   DelegationRuntime runtime(runner);
 
@@ -307,7 +310,7 @@ TEST(SubagentTaskToolTest, AppendActivatesAnIdleChildAndSteersARunningOne) {
     outcome.final_text = "answer for " + spec.prompt;
     return outcome;
   };
-  runner.cancel = [](const std::string&) {};
+  runner.cancel = [](const std::string&) { return true; };
   runner.steer = [](const std::string& session_id, const std::string&) {
     return session_id == "child-1" ? std::string("turn-1") : std::string();
   };

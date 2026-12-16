@@ -43,6 +43,28 @@ class ToolsTest : public ::testing::Test {
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   }
 
+  static std::string Utf16LeAscii(const std::string& text) {
+    std::string bytes;
+    bytes.push_back(static_cast<char>(0xff));
+    bytes.push_back(static_cast<char>(0xfe));
+    for (unsigned char c : text) {
+      bytes.push_back(static_cast<char>(c));
+      bytes.push_back('\0');
+    }
+    return bytes;
+  }
+
+  static std::string Utf16LeText(const std::u16string& text) {
+    std::string bytes;
+    bytes.push_back(static_cast<char>(0xff));
+    bytes.push_back(static_cast<char>(0xfe));
+    for (char16_t unit : text) {
+      bytes.push_back(static_cast<char>(unit & 0xff));
+      bytes.push_back(static_cast<char>(unit >> 8));
+    }
+    return bytes;
+  }
+
   fs::path root_;
 };
 
@@ -77,6 +99,36 @@ TEST_F(ToolsTest, ReadFollowsSymlinksAndPreservesDirectoryError) {
   EXPECT_EQ(linked_file.text, "     1\xe2\x86\x92through link\n");
   EXPECT_EQ(tool->Execute(json{{"path", "directory-link"}}).text,
             "Path is a directory: directory-link");
+}
+
+TEST_F(ToolsTest, ReadStripsUtf8BomAndAllowsNormalTextControls) {
+  const std::string bom("\xef\xbb\xbf", 3);
+  Write("utf8-bom.txt", bom + "one\tcolumn\r\n\nlast\n");
+  auto tool = MakeReadTool(root_);
+
+  agent_core::ToolResult out = tool->Execute(json{{"path", "utf8-bom.txt"}});
+  EXPECT_FALSE(out.is_error) << out.text;
+  EXPECT_EQ(out.text, "     1\xe2\x86\x92one\tcolumn\r\n     2\xe2\x86\x92\n     3\xe2\x86\x92last\n");
+}
+
+TEST_F(ToolsTest, ReadDecodesUtf16LeBomToUtf8Lines) {
+  Write("utf16le.txt", Utf16LeText(u"first\n猫\n"));
+  auto tool = MakeReadTool(root_);
+
+  agent_core::ToolResult out = tool->Execute(json{{"path", "utf16le.txt"}});
+  EXPECT_FALSE(out.is_error) << out.text;
+  EXPECT_EQ(out.text, "     1\xe2\x86\x92" "first\n     2\xe2\x86\x92\xe7\x8c\xab\n");
+}
+
+TEST_F(ToolsTest, ReadRejectsUtf16BeNulAndMostlyControlData) {
+  Write("utf16be.txt", std::string({static_cast<char>(0xfe), static_cast<char>(0xff), '\0', 'x'}));
+  Write("nul.bin", std::string("text\0tail", 9));
+  Write("controls.bin", std::string("\x01\x02\x03x", 4));
+  auto tool = MakeReadTool(root_);
+
+  EXPECT_TRUE(tool->Execute(json{{"path", "utf16be.txt"}}).is_error);
+  EXPECT_TRUE(tool->Execute(json{{"path", "nul.bin"}}).is_error);
+  EXPECT_TRUE(tool->Execute(json{{"path", "controls.bin"}}).is_error);
 }
 
 TEST_F(ToolsTest, ReadRejectsSpecialFileTypesWithoutOpeningThem) {
@@ -125,6 +177,39 @@ TEST_F(ToolsTest, WriteCreatesParentsAndReportsBytes) {
   EXPECT_NE(out.text.find("(created)"), std::string::npos);
 }
 
+TEST_F(ToolsTest, WritePreservesUtf8BomAndCrLf) {
+  const std::string bom("\xef\xbb\xbf", 3);
+  Write("utf8.txt", bom + "old\r\nline\r\n");
+  auto tool = MakeWriteTool(root_);
+
+  agent_core::ToolResult out =
+      tool->Execute(json{{"path", "utf8.txt"}, {"content", "new\r\ntext\r\n"}});
+  EXPECT_FALSE(out.is_error) << out.text;
+  EXPECT_EQ(ReadFile("utf8.txt"), bom + "new\r\ntext\r\n");
+}
+
+TEST_F(ToolsTest, WritePreservesUtf16LeBom) {
+  Write("utf16.txt", Utf16LeAscii("old\r\n"));
+  auto tool = MakeWriteTool(root_);
+
+  agent_core::ToolResult out =
+      tool->Execute(json{{"path", "utf16.txt"}, {"content", "new猫\r\n"}});
+  EXPECT_FALSE(out.is_error) << out.text;
+  EXPECT_EQ(ReadFile("utf16.txt"), Utf16LeAscii("new") + std::string("\x2b\x73", 2) +
+                                           std::string("\r\0\n\0", 4));
+}
+
+TEST_F(ToolsTest, WriteFailureDoesNotDamageExistingDirectoryContents) {
+  Write("occupied/keep.txt", "safe\n");
+  auto tool = MakeWriteTool(root_);
+
+  agent_core::ToolResult out =
+      tool->Execute(json{{"path", "occupied"}, {"content", "replacement"}});
+  EXPECT_TRUE(out.is_error);
+  EXPECT_EQ(ReadFile("occupied/keep.txt"), "safe\n");
+  EXPECT_EQ(std::distance(fs::directory_iterator(root_), fs::directory_iterator()), 1);
+}
+
 TEST_F(ToolsTest, EditRequiresUniqueMatchUnlessReplaceAll) {
   Write("a.txt", "foo bar foo\n");
   auto tool = MakeEditTool(root_);
@@ -142,6 +227,30 @@ TEST_F(ToolsTest, EditRequiresUniqueMatchUnlessReplaceAll) {
   EXPECT_FALSE(all.is_error) << all.text;
   EXPECT_EQ(ReadFile("a.txt"), "baz bar baz\n");
   EXPECT_NE(all.text.find("2 block(s)"), std::string::npos);
+}
+
+TEST_F(ToolsTest, EditPreservesUtf8BomAndCrLf) {
+  const std::string bom("\xef\xbb\xbf", 3);
+  Write("utf8.txt", bom + "left\r\nold\r\nright\r\n");
+  auto tool = MakeEditTool(root_);
+
+  agent_core::ToolResult out = tool->Execute(json{{"file_path", "utf8.txt"},
+                                                  {"old_string", "old\r\n"},
+                                                  {"new_string", "new\n"}});
+  EXPECT_FALSE(out.is_error) << out.text;
+  EXPECT_EQ(ReadFile("utf8.txt"), bom + "left\r\nnew\r\nright\r\n");
+}
+
+TEST_F(ToolsTest, EditDecodesUtf16LeBeforeMatchingAndStripsNewStringLineNumbers) {
+  const std::string cjk_utf16{static_cast<char>(0x2b), static_cast<char>(0x73)};
+  Write("utf16.txt", Utf16LeAscii("old\r\n") + cjk_utf16);
+  auto tool = MakeEditTool(root_);
+
+  agent_core::ToolResult out = tool->Execute(json{{"file_path", "utf16.txt"},
+                                                  {"old_string", "     1\xe2\x86\x92old\r\n"},
+                                                  {"new_string", "     1\xe2\x86\x92new\n"}});
+  EXPECT_FALSE(out.is_error) << out.text;
+  EXPECT_EQ(ReadFile("utf16.txt"), Utf16LeAscii("new\r\n") + cjk_utf16);
 }
 
 TEST_F(ToolsTest, EditRejectsMissingAndIdenticalText) {
@@ -294,6 +403,83 @@ TEST_F(ToolsTest, PermissionGateChecksExternalPathsAndSymlinkTargets) {
       gate.Check(read, json{{"path", (outside / "readable.txt").string()}});
   EXPECT_EQ(external.behavior, permission::Behavior::kAsk);
   EXPECT_EQ(external.reason_type, "pathValidation");
+}
+
+TEST_F(ToolsTest, BashSafetyCoversWrappedDeletesAndSymlinkWriteTargets) {
+  const fs::path workspace = root_ / "workspace";
+  const fs::path outside = root_ / "outside";
+  Write("workspace/local.txt", "local");
+  Write("outside/.env", "secret");
+  Write("outside/target.txt", "external");
+  fs::create_symlink(workspace / "local.txt", workspace / "local-link");
+  fs::create_symlink(outside / ".env", workspace / "secret-link");
+  fs::create_symlink(outside / "target.txt", workspace / "outside-link");
+
+  permission::Rule allow_bash;
+  allow_bash.behavior = permission::Behavior::kAllow;
+  allow_bash.value.tool_name = "bash";
+  allow_bash.value.matcher.kind = permission::MatcherKind::kTool;
+  permission::Rule allow_read;
+  allow_read.behavior = permission::Behavior::kAllow;
+  allow_read.value.tool_name = "read";
+  allow_read.value.matcher.kind = permission::MatcherKind::kTool;
+  permission::Context context;
+  context.mode = permission::Mode::kAuto;
+  context.working_directory = workspace;
+  permission::Engine auto_engine({allow_bash, allow_read}, context);
+  for (const char* command : {"env find . -delete",
+                              "printf ok && command find . -delete",
+                              "bash -c 'find . -delete'"}) {
+    EXPECT_EQ(auto_engine.Check("bash", {{"command", command}}).behavior,
+              permission::Behavior::kDeny)
+        << command;
+  }
+  EXPECT_EQ(auto_engine.Check("bash", {{"command", "printf data > local-link"}}).behavior,
+            permission::Behavior::kAllow);
+  EXPECT_EQ(auto_engine.Check("bash", {{"command", "printf data > local-link 2>&1"}}).behavior,
+            permission::Behavior::kAllow);
+  EXPECT_EQ(auto_engine.Check("bash", {{"command", "printf data > outside-link"}}).behavior,
+            permission::Behavior::kAsk);
+  // Ordinary checker boundary asks in normal modes precede broad tool allows.
+  EXPECT_EQ(auto_engine.Check("read", {{"path", (outside / "target.txt").string()}}).behavior,
+            permission::Behavior::kAsk);
+
+  context.mode = permission::Mode::kBypassPermissions;
+  permission::Engine bypass_engine({allow_bash, allow_read}, context);
+  for (const char* command : {"env find . -delete",
+                              "printf ok && command find . -delete",
+                              "bash -c 'find . -delete'"}) {
+    EXPECT_EQ(bypass_engine.Check("bash", {{"command", command}}).behavior,
+              permission::Behavior::kDeny)
+        << command;
+  }
+  const permission::Decision sensitive =
+      bypass_engine.Check("bash", {{"command", "printf data > secret-link"}});
+  EXPECT_EQ(sensitive.behavior, permission::Behavior::kDeny);
+  EXPECT_TRUE(sensitive.bypass_immune);
+  EXPECT_EQ(bypass_engine.Check("read", {{"path", (outside / "target.txt").string()}}).behavior,
+            permission::Behavior::kAllow);
+
+  context.mode = permission::Mode::kOff;
+  permission::Engine off_engine({allow_bash, allow_read}, context);
+  EXPECT_EQ(off_engine.Check("bash", {{"command", "mkfs.ext4 /dev/sda"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(off_engine.Check("bash", {{"command", "env find . -delete"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(off_engine.Check("bash", {{"command", "bash -c 'find . -delete'"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(off_engine.Check("read", {{"path", "secret-link"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(off_engine.Check("read", {{"path", (outside / "target.txt").string()}}).behavior,
+            permission::Behavior::kAllow);
+
+  permission::Rule deny_read;
+  deny_read.behavior = permission::Behavior::kDeny;
+  deny_read.value.tool_name = "read";
+  deny_read.value.matcher.kind = permission::MatcherKind::kTool;
+  permission::Engine explicit_deny_off_engine({allow_read, deny_read}, context);
+  EXPECT_EQ(explicit_deny_off_engine.Check("read", {{"path", "ordinary.txt"}}).behavior,
+            permission::Behavior::kDeny);
 }
 
 TEST_F(ToolsTest, ExplicitFilesystemRulesPrecedeExternalPathFallbackAndMode) {

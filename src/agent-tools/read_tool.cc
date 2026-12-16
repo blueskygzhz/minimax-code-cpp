@@ -79,11 +79,13 @@ class ReadTool : public agent_core::Tool {
     }
     std::optional<std::string> bytes = ReadFileBytes(path);
     if (!bytes) return {definition_.name, "File not found or unreadable: " + path_text, true};
-    if (bytes->find('\0') != std::string::npos) {
-      return {definition_.name, "Refusing to read binary file: " + path_text, true};
+    std::optional<std::string> decoded_text = DecodeReadText(*bytes);
+    if (!decoded_text) {
+      return {definition_.name, "Refusing to read binary or unsupported text encoding file: " + path_text,
+              true};
     }
 
-    std::vector<std::string> lines = SplitLines(*bytes);
+    std::vector<std::string> lines = SplitLines(*decoded_text);
     const std::size_t total = lines.size();
     if (total == 0) return {definition_.name, kEmptyFileReminder, false};
 
@@ -107,7 +109,7 @@ class ReadTool : public agent_core::Tool {
       user_limited = end - start;
     }
 
-    const bool trailing_newline = end == total && !bytes->empty() && bytes->back() == '\n';
+    const bool trailing_newline = end == total && !decoded_text->empty() && decoded_text->back() == '\n';
     Truncated body = TruncateHead(JoinLines(lines, start, end));
     std::string text = body.text;
     std::size_t shown = SplitLines(body.text).size();

@@ -1,6 +1,7 @@
 #include <atomic>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
@@ -12,6 +13,7 @@
 #include "agent-modules/segment-compaction/coordinator.h"
 #include "config/config.h"
 #include "config/data_dir.h"
+#include "agent-modules/session-report/llm_call_report_store.h"
 #include "local-runtime-v2/session_store.h"
 #include "local-runtime-v2/turn_service.h"
 
@@ -192,6 +194,19 @@ TEST_F(SessionCommandTest, AManualCompactionRebuildsAHistoryItCanShrink) {
     return std::unique_ptr<agent_runtime::Provider>(new ReplayProvider(script));
   });
 
+  const SessionPaths report_paths = store_->PathsFor(metadata);
+  agent_modules::session_report::LlmCallReportStore reports(
+      report_paths.dir, report_paths.dir / "snapshots");
+  agent_modules::session_report::LlmCallEnvelope envelope;
+  envelope.system_prompt = "prepared call";
+  ASSERT_TRUE(reports.WriteCurrent(envelope, error)) << error;
+  {
+    // A non-directory snapshot path makes report freezing fail after the ledger commits.
+    std::ofstream snapshots_path(report_paths.dir / "snapshots");
+    ASSERT_TRUE(snapshots_path);
+    snapshots_path << "not a directory";
+  }
+
   TurnRequest compact = Request("");
   compact.prompt.clear();
   compact.session_id = metadata.session_id;
@@ -201,14 +216,19 @@ TEST_F(SessionCommandTest, AManualCompactionRebuildsAHistoryItCanShrink) {
                                  const agent_modules::segment_compaction::SegmentTraceEvent& e) {
     traces.push_back(e);
   };
-  const RunOutcome outcome =
-      service.RunSessionCommand(compact, agent_core::TurnEvents{}, nullptr);
+  std::vector<std::string> warnings;
+  agent_core::TurnEvents events;
+  events.on_warning = [&warnings](const std::string& warning) { warnings.push_back(warning); };
+  const RunOutcome outcome = service.RunSessionCommand(compact, events, nullptr);
   std::string diagnostics;
   for (const agent_modules::segment_compaction::SegmentTraceEvent& event : traces) {
     diagnostics += event.trigger + "/" + event.outcome + ":" + event.reason + " ";
   }
   ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded)
       << outcome.error.message << " traces: " << diagnostics;
+  ASSERT_EQ(warnings.size(), 1u);
+  EXPECT_NE(warnings.front().find("session_llm_call_evidence_failed:"), std::string::npos);
+  EXPECT_TRUE(fs::exists(report_paths.dir / "llm-call.json"));
 
   protocol::SessionMetadata loaded;
   ASSERT_TRUE(store_->Load(metadata.session_id, loaded, error)) << error;

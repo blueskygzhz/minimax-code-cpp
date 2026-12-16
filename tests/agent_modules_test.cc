@@ -1,8 +1,10 @@
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -100,23 +102,162 @@ TEST_F(AgentModulesTest, PermissionDeniesSecretsAndDestructiveCommands) {
   EXPECT_EQ(engine.Check("read", {{"path", ".env"}}).behavior, permission::Behavior::kDeny);
   EXPECT_EQ(engine.Check("bash", {{"command", "mkfs.ext4 /dev/sda"}}).behavior,
             permission::Behavior::kDeny);
+  EXPECT_EQ(engine.Check("bash", {{"command", "find . -delete"}}).behavior,
+            permission::Behavior::kDeny);
   EXPECT_EQ(engine.Check("bash", {{"command", "ls -la"}}).behavior, permission::Behavior::kAllow);
   EXPECT_EQ(engine.Check("write", {{"path", "notes.md"}}).behavior, permission::Behavior::kAllow);
+}
+
+TEST_F(AgentModulesTest, HardSafetyDenialsWinOverAllowRulesAndBypassMode) {
+  permission::Rule allow_bash;
+  allow_bash.behavior = permission::Behavior::kAllow;
+  allow_bash.value.tool_name = "bash";
+  allow_bash.value.matcher.kind = permission::MatcherKind::kTool;
+  permission::Rule allow_read;
+  allow_read.behavior = permission::Behavior::kAllow;
+  allow_read.value.tool_name = "read";
+  allow_read.value.matcher.kind = permission::MatcherKind::kTool;
+
+  permission::Context context;
+  context.mode = permission::Mode::kAuto;
+  context.working_directory = root_;
+  permission::Engine auto_engine({allow_bash, allow_read}, context);
+  EXPECT_EQ(auto_engine.Check("bash", {{"command", "mkfs.ext4 /dev/sda"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(auto_engine.Check("read", {{"path", ".env"}}).behavior,
+            permission::Behavior::kDeny);
+
+  context.mode = permission::Mode::kBypassPermissions;
+  permission::Engine bypass_engine({allow_bash, allow_read}, context);
+  EXPECT_EQ(bypass_engine.Check("bash", {{"command", "mkfs.ext4 /dev/sda"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(bypass_engine.Check("read", {{"path", ".env"}}).behavior,
+            permission::Behavior::kDeny);
+}
+
+TEST_F(AgentModulesTest, CorruptPermissionFileFailsClosedForEveryTool) {
+  WriteFile(root_ / "permission.json", "{");
+  permission::RuleStore store(root_);
+  std::vector<std::string> warnings;
+  const std::vector<permission::Rule> rules = store.Load("", "", warnings);
+  ASSERT_EQ(warnings.size(), 1u);
+
+  permission::Context context;
+  context.mode = permission::Mode::kAuto;
+  context.working_directory = root_;
+  permission::Engine engine(rules, context);
+  EXPECT_EQ(engine.Check("read", {{"path", "notes.txt"}}).behavior,
+            permission::Behavior::kDeny);
+  EXPECT_EQ(engine.Check("bash", {{"command", "ls"}}).behavior,
+            permission::Behavior::kDeny);
 }
 
 TEST_F(AgentModulesTest, RunawayGuardRemindsOnceAfterRepeats) {
   runaway_guard::Guard guard;
   std::vector<runaway_guard::StepObservation> step{
-      {"call-1", "bash", R"({"command":"ls"})", "a\n", false}};
-  EXPECT_FALSE(guard.Observe("turn-1", step, true).has_value());
+      {"call-1", "bash", {{"command", "ls"}}, "a\n", false}};
+  EXPECT_FALSE(guard.Observe("session-1", "turn-1", step, true).has_value());
   step[0].tool_call_id = "call-2";
-  EXPECT_FALSE(guard.Observe("turn-1", step, true).has_value());
+  EXPECT_FALSE(guard.Observe("session-1", "turn-1", step, true).has_value());
   step[0].tool_call_id = "call-3";
-  EXPECT_TRUE(guard.Observe("turn-1", step, true).has_value());
+  EXPECT_TRUE(guard.Observe("session-1", "turn-1", step, true).has_value());
 
   // Only one steering reminder per Turn.
   step[0].tool_call_id = "call-4";
-  EXPECT_FALSE(guard.Observe("turn-1", step, true).has_value());
+  EXPECT_FALSE(guard.Observe("session-1", "turn-1", step, true).has_value());
+}
+
+TEST_F(AgentModulesTest, RunawayGuardIsolatesInterleavedSessionAndTurnStates) {
+  runaway_guard::Guard guard;
+  auto step = [](const std::string& id) {
+    return std::vector<runaway_guard::StepObservation>{
+        {id, "bash", {{"command", "ls"}}, "same output", false}};
+  };
+
+  EXPECT_FALSE(guard.Observe("session-a", "same-turn", step("a1"), true));
+  EXPECT_FALSE(guard.Observe("session-b", "same-turn", step("b1"), true));
+  EXPECT_FALSE(guard.Observe("session-a", "same-turn", step("a2"), true));
+  EXPECT_FALSE(guard.Observe("session-b", "same-turn", step("b2"), true));
+  const auto a_reminder = guard.Observe("session-a", "same-turn", step("a3"), true);
+  ASSERT_TRUE(a_reminder);
+  EXPECT_EQ(a_reminder->signal, runaway_guard::SignalKind::kExactActionRepeat);
+  const auto b_reminder = guard.Observe("session-b", "same-turn", step("b3"), true);
+  ASSERT_TRUE(b_reminder);
+  EXPECT_EQ(b_reminder->signal, runaway_guard::SignalKind::kExactActionRepeat);
+
+  // A separate Turn in the same Session also keeps its own baseline.
+  EXPECT_FALSE(guard.Observe("session-a", "other-turn", step("c1"), true));
+  EXPECT_FALSE(guard.Observe("session-a", "other-turn", step("c2"), true));
+  EXPECT_TRUE(guard.Observe("session-a", "other-turn", step("c3"), true));
+}
+
+TEST_F(AgentModulesTest, RunawayGuardIsSafeForConcurrentTurns) {
+  runaway_guard::Guard guard;
+  std::atomic<int> reminders{0};
+  auto run_turn = [&](const std::string& session_id) {
+    for (int index = 0; index < 3; ++index) {
+      const std::vector<runaway_guard::StepObservation> step{
+          {session_id + "-" + std::to_string(index), "bash", {{"command", "ls"}}, "same output",
+           false}};
+      if (guard.Observe(session_id, "turn", step, true)) ++reminders;
+    }
+  };
+
+  std::thread first(run_turn, "session-a");
+  std::thread second(run_turn, "session-b");
+  first.join();
+  second.join();
+  EXPECT_EQ(reminders.load(), 2);
+}
+
+TEST_F(AgentModulesTest, RunawayGuardDoesNotSteerOnResultOnlyOrAbabObservations) {
+  runaway_guard::Options options;
+  options.remind_after_occurrences = 3;
+  runaway_guard::Guard result_guard(options);
+  for (int index = 1; index <= 4; ++index) {
+    const std::vector<runaway_guard::StepObservation> step{
+        {"result-" + std::to_string(index), "bash", {{"command", std::to_string(index)}},
+         "same result", false}};
+    EXPECT_FALSE(result_guard.Observe("session", "result-turn", step, true));
+  }
+
+  runaway_guard::Guard abab_guard(options);
+  const std::vector<std::string> actions = {"a", "b", "a", "b"};
+  for (std::size_t index = 0; index < actions.size(); ++index) {
+    const std::vector<runaway_guard::StepObservation> step{
+        {"abab-" + std::to_string(index), "bash", {{"command", actions[index]}},
+         "result-" + std::to_string(index), false}};
+    EXPECT_FALSE(abab_guard.Observe("session", "abab-turn", step, true));
+  }
+
+  runaway_guard::Guard priority_guard(options);
+  for (int index = 1; index <= 3; ++index) {
+    const std::vector<runaway_guard::StepObservation> step{
+        {"priority-" + std::to_string(index), "bash", {{"command", "same"}},
+         "failure " + std::to_string(index), true, "SHELL_FAILURE"}};
+    const auto reminder = priority_guard.Observe("session", "priority-turn", step, true);
+    if (index < 3) {
+      EXPECT_FALSE(reminder);
+    } else {
+      ASSERT_TRUE(reminder);
+      EXPECT_EQ(reminder->signal, runaway_guard::SignalKind::kSameErrorFamily);
+    }
+  }
+}
+
+TEST_F(AgentModulesTest, RunawayGuardSkipsOversizedArgumentsInsteadOfHashingTheirPrefix) {
+  runaway_guard::Options options;
+  options.remind_after_occurrences = 3;
+  options.max_fingerprint_bytes = 64;
+  runaway_guard::Guard guard(options);
+
+  for (int index = 1; index <= 3; ++index) {
+    const std::vector<runaway_guard::StepObservation> step{
+        {"long-" + std::to_string(index), "bash",
+         {{"command", std::string(128, 'x') + std::to_string(index)}},
+         "result-" + std::to_string(index), false}};
+    EXPECT_FALSE(guard.Observe("session", "long-turn", step, true));
+  }
 }
 
 TEST_F(AgentModulesTest, SkillsParseFrontmatterAndPreferProjectSources) {
@@ -206,6 +347,56 @@ TEST_F(AgentModulesTest, SessionReportSkipsUnchangedEnvelopes) {
   const auto modified = fs::last_write_time(store.current_file());
   ASSERT_TRUE(store.WriteCurrent(envelope, error));
   EXPECT_EQ(fs::last_write_time(store.current_file()), modified);
+}
+
+TEST_F(AgentModulesTest, SessionReportFreezeRequiresAnExactSnapshotIdAndConsumesCurrent) {
+  const fs::path session = root_ / "session";
+  const fs::path snapshots = session / "snapshots";
+  session_report::LlmCallReportStore store(session, snapshots);
+  session_report::LlmCallEnvelope envelope;
+  envelope.system_prompt = "prompt";
+  envelope.model = "MiniMax-M3.1-Flash";
+  envelope.provider = "minimax";
+  envelope.api = "openai-completions";
+  envelope.thinking_level = "medium";
+  const std::string content = session_report::SerializeCanonicalJson(
+      session_report::ToJson(envelope));
+  std::string error;
+  ASSERT_TRUE(store.WriteCurrent(envelope, error)) << error;
+
+  // A substring match must not associate compact-1 with compact-10.
+  WriteFile(snapshots / "g000000000001--compact-10.jsonl", "snapshot\n");
+  ASSERT_TRUE(store.FreezeCompletedCompaction("compact-1", error)) << error;
+  EXPECT_TRUE(fs::exists(store.current_file()));
+  EXPECT_FALSE(fs::exists(snapshots / "env-g000000000001--compact-10.json"));
+
+  WriteFile(snapshots / "g000000000002--compact-1.jsonl", "snapshot\n");
+  ASSERT_TRUE(store.FreezeCompletedCompaction("compact-1", error)) << error;
+  EXPECT_FALSE(fs::exists(store.current_file()));
+  std::string frozen;
+  std::ifstream in(snapshots / "env-g000000000002--compact-1.json");
+  frozen.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  EXPECT_EQ(frozen, content);
+
+  // A consumed fingerprint must not suppress the next Turn's identical write.
+  ASSERT_TRUE(store.WriteCurrent(envelope, error)) << error;
+  EXPECT_TRUE(fs::exists(store.current_file()));
+}
+
+TEST_F(AgentModulesTest, SessionReportFreezeFailurePreservesCurrentEvidence) {
+  const fs::path session = root_ / "session";
+  const fs::path snapshots = session / "snapshots";
+  session_report::LlmCallReportStore store(session, snapshots);
+  session_report::LlmCallEnvelope envelope;
+  envelope.system_prompt = "prompt";
+  std::string error;
+  ASSERT_TRUE(store.WriteCurrent(envelope, error)) << error;
+  WriteFile(snapshots / "g000000000001--compact-1.jsonl", "snapshot\n");
+  WriteFile(snapshots / "env-g000000000001--compact-1.json", "conflicting report\n");
+
+  EXPECT_FALSE(store.FreezeCompletedCompaction("compact-1", error));
+  EXPECT_NE(error.find("conflicts"), std::string::npos);
+  EXPECT_TRUE(fs::exists(store.current_file()));
 }
 
 TEST_F(AgentModulesTest, McpToolNamesAreNormalizedAndBounded) {

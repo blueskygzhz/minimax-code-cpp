@@ -32,6 +32,8 @@ struct ToolResult {
   // Set by a lifecycle tool (EnterPlanMode / ExitPlanMode / wrap_up): the Turn
   // ends as soon as this result is recorded.
   bool terminate = false;
+  // Optional source-owned structured failure code for observers. Not inferred from text.
+  std::string error_code;
 };
 
 class Tool {

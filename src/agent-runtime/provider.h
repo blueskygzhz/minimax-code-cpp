@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,6 +28,15 @@ struct ModelConfig {
   std::string api_key;
   std::int64_t max_tokens = 8192;
   std::int64_t context_window = 0;
+  // Defaults preserve the historical request behavior for direct ModelConfig callers.
+  bool reasoning = true;
+  // OpenAI-compatible provider overrides. Empty values use provider/base URL detection.
+  std::optional<std::string> max_tokens_field;
+  std::optional<bool> supports_usage_in_streaming;
+  std::optional<bool> supports_reasoning_effort;
+  std::optional<std::string> thinking_format;
+  // Null map values mean that a level has no explicit wire equivalent.
+  std::map<std::string, std::optional<std::string>> thinking_level_map;
 };
 
 struct StreamCallbacks {

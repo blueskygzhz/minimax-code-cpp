@@ -12,8 +12,7 @@
 namespace mcode::agent_modules::subagent {
 namespace {
 
-// How long one stop waits for a child run to settle before reporting it as
-// still active, and how long the target of a stop gets on its own.
+// Maximum wait for child Turns to settle after an accepted cancellation.
 constexpr std::int64_t kStopWaitMs = 2000;
 
 std::string NewTaskId() { return "task_" + shared::NewUuid(); }
@@ -450,59 +449,54 @@ StopReceipt DelegationRuntime::Stop(const std::string& root_session_id,
   }
 
   if (target) {
-    // The target itself may be a Session this process did not spawn (an older
-    // member of the tree); the host still has to cancel the Turn it is driving.
-    if (runner_.cancel && !RecordOf(*target)) runner_.cancel(*target);
+    // A target may be a Session this process did not spawn (an older member of
+    // the tree); the host still has to cancel its Turn when it accepts that stop.
+    if (runner_.cancel && !RecordOf(*target) && runner_.cancel(*target)) {
+      receipt.stopped_session_ids.push_back(*target);
+    }
   } else {
-    // Stopping the whole tree stops the root too. The Runtime accepts an abort of
-    // a Session with no running Turn as success, and the reference reads that
-    // truthiness, so an idle root reports `rootStopped` as well.
-    if (runner_.cancel) runner_.cancel(root_session_id);
-    receipt.root_stopped = true;
+    // Match the reference: an accepted abort of an idle root still counts as
+    // stopped, while a host that cannot find the root must not claim it did.
+    receipt.root_stopped = runner_.cancel && runner_.cancel(root_session_id);
   }
 
   // Statuses before the stop decide who can still be stopped and who already failed.
-  std::vector<std::string> candidates;
   for (const std::shared_ptr<Record>& record : scope) {
+    const std::string& session_id = record->member.session_id;
     const AgentStatus status = StatusOf(*record);
     if (status == AgentStatus::kFailed) {
-      receipt.failed_session_ids.push_back(record->member.session_id);
+      receipt.failed_session_ids.push_back(session_id);
       continue;
     }
     if (!IsActiveStatus(status)) continue;
-    candidates.push_back(record->member.session_id);
-    {
-      std::lock_guard<std::mutex> lock(record->mutex);
-      record->stop_requested = true;
+
+    const bool accepted = runner_.cancel && runner_.cancel(session_id);
+    if (accepted) {
+      {
+        std::lock_guard<std::mutex> lock(record->mutex);
+        record->stop_requested = true;
+      }
+      // The receipt reports accepted aborts, as the TS runtime does; a provider
+      // can still take time to observe cancellation and settle its Turn.
+      receipt.stopped_session_ids.push_back(session_id);
     }
-    if (runner_.cancel) runner_.cancel(record->member.session_id);
   }
 
-  // A cancelled Turn settles between two model calls at the latest; the wait is
-  // bounded so a wedged provider cannot hold the stop response open.
-  for (const std::string& session_id : candidates) {
+  // Give accepted aborts a bounded chance to settle before the caller resumes.
+  // The receipt still reflects the accepted request, as in the TS runtime.
+  for (const std::string& session_id : receipt.stopped_session_ids) {
     WaitFor(session_id, kStopWaitMs);
   }
 
-  for (const std::string& session_id : candidates) {
-    const bool settled = WaitFor(session_id, 0);
-    if (settled) {
-      receipt.stopped_session_ids.push_back(session_id);
-    } else {
-      receipt.active_session_ids.push_back(session_id);
-    }
-  }
-  // A member that kept running for another reason (a Turn that ended on its own
-  // and left it queued again) is active, not stopped.
+  // Any still-active member whose abort was not accepted remains active. Accepted
+  // stops are not duplicated here even if the underlying Turn is still settling.
   for (const std::shared_ptr<Record>& record : scope) {
     const std::string& session_id = record->member.session_id;
     if (!IsActiveStatus(StatusOf(*record))) continue;
-    const bool already =
-        std::find(receipt.active_session_ids.begin(), receipt.active_session_ids.end(),
-                  session_id) != receipt.active_session_ids.end() ||
+    const bool already_stopped =
         std::find(receipt.stopped_session_ids.begin(), receipt.stopped_session_ids.end(),
                   session_id) != receipt.stopped_session_ids.end();
-    if (!already) receipt.active_session_ids.push_back(session_id);
+    if (!already_stopped) receipt.active_session_ids.push_back(session_id);
   }
   std::sort(receipt.failed_session_ids.begin(), receipt.failed_session_ids.end());
   Notify(root_session_id);

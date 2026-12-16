@@ -181,8 +181,8 @@ std::string SerializeRuleValue(const RuleValue& value) {
 bool RuleMatches(const Rule& rule, const std::string& tool_name, const nlohmann::json& input,
                  const std::filesystem::path& workspace) {
   const std::string& rule_tool = rule.value.tool_name;
-  const bool tool_matches =
-      rule_tool == tool_name || (rule_tool == "fs" && IsFsTool(tool_name));
+  const bool tool_matches = rule_tool == "*" || rule_tool == tool_name ||
+                            (rule_tool == "fs" && IsFsTool(tool_name));
   if (!tool_matches) return false;
   Matcher matcher = rule.value.matcher;
   if (matcher.kind == MatcherKind::kTool && !rule.value.rule_content.empty()) {

@@ -1,9 +1,12 @@
 #include "agent-runtime/anthropic_messages.h"
 
+#include <limits>
 #include <map>
 #include <optional>
 #include <stdexcept>
 #include <string>
+
+#include "shared/strings.h"
 
 namespace mcode::agent_runtime {
 namespace {
@@ -43,20 +46,28 @@ json ConvertAssistant(const AssistantMessage& message) {
   json content = json::array();
   for (const auto& block : message.content) {
     if (const auto* text = std::get_if<TextBlock>(&block)) {
-      if (!text->text.empty()) content.push_back({{"type", "text"}, {"text", text->text}});
+      if (!shared::Trim(text->text).empty()) {
+        content.push_back({{"type", "text"}, {"text", text->text}});
+      }
     } else if (const auto* thinking = std::get_if<ThinkingBlock>(&block)) {
       if (thinking->redacted) {
         if (!thinking->thinking_signature) {
           throw std::invalid_argument("redacted thinking block is missing opaque data");
         }
         content.push_back({{"type", "redacted_thinking"}, {"data", *thinking->thinking_signature}});
-      } else if (thinking->thinking_signature) {
-        content.push_back({{"type", "thinking"}, {"thinking", thinking->thinking},
-                           {"signature", *thinking->thinking_signature}});
-      } else if (!thinking->thinking.empty()) {
-        // Unsigned historical thinking cannot be replayed as a thinking block.
-        // Match pi-ai's fallback rather than silently dropping the content.
-        content.push_back({{"type", "text"}, {"text", thinking->thinking}});
+      } else {
+        const bool has_signature = thinking->thinking_signature &&
+                                   !shared::Trim(*thinking->thinking_signature).empty();
+        const bool has_thinking = !shared::Trim(thinking->thinking).empty();
+        if (!has_thinking && !has_signature) continue;
+        if (has_signature) {
+          content.push_back({{"type", "thinking"}, {"thinking", thinking->thinking},
+                             {"signature", *thinking->thinking_signature}});
+        } else {
+          // Unsigned or empty-signature thinking cannot be replayed as a thinking block.
+          // Match the provider's default compatibility behavior by preserving it as text.
+          content.push_back({{"type", "text"}, {"text", thinking->thinking}});
+        }
       }
     } else if (const auto* call = std::get_if<ToolCallBlock>(&block)) {
       content.push_back({{"type", "tool_use"}, {"id", call->id}, {"name", call->name},
@@ -173,9 +184,11 @@ class AnthropicMessagesSink : public StreamEventSink {
     const json& message = payload["message"];
     if (message.contains("usage") && message["usage"].is_object()) {
       const json& usage = message["usage"];
-      usage_.input = usage.value("input_tokens", 0);
-      usage_.cache_read = usage.value("cache_read_input_tokens", 0);
-      usage_.cache_write = usage.value("cache_creation_input_tokens", 0);
+      usage_.input = ReadUsageField(usage, "input_tokens").value_or(0);
+      usage_.output = ReadUsageField(usage, "output_tokens").value_or(0);
+      usage_.cache_read = ReadUsageField(usage, "cache_read_input_tokens").value_or(0);
+      usage_.cache_write = ReadUsageField(usage, "cache_creation_input_tokens").value_or(0);
+      UpdateTotalUsage();
     }
   }
 
@@ -249,8 +262,34 @@ class AnthropicMessagesSink : public StreamEventSink {
       }
     }
     if (payload.contains("usage") && payload["usage"].is_object()) {
-      usage_.output = payload["usage"].value("output_tokens", usage_.output);
+      const json& usage = payload["usage"];
+      if (const auto value = ReadUsageField(usage, "input_tokens")) usage_.input = *value;
+      if (const auto value = ReadUsageField(usage, "output_tokens")) usage_.output = *value;
+      if (const auto value = ReadUsageField(usage, "cache_read_input_tokens")) {
+        usage_.cache_read = *value;
+      }
+      if (const auto value = ReadUsageField(usage, "cache_creation_input_tokens")) {
+        usage_.cache_write = *value;
+      }
     }
+    UpdateTotalUsage();
+  }
+
+  static std::optional<std::int64_t> ReadUsageField(const json& usage, const char* field) {
+    if (!usage.contains(field) || usage[field].is_null() || !usage[field].is_number_integer()) {
+      return std::nullopt;
+    }
+    if (usage[field].is_number_unsigned()) {
+      const auto value = usage[field].get<std::uint64_t>();
+      if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+        return std::nullopt;
+      }
+      return static_cast<std::int64_t>(value);
+    }
+    return usage[field].get<std::int64_t>();
+  }
+
+  void UpdateTotalUsage() {
     usage_.total_tokens = usage_.input + usage_.output + usage_.cache_read + usage_.cache_write;
   }
 

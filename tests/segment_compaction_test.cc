@@ -118,11 +118,12 @@ class FakeProvider : public ar::Provider {
 
   explicit FakeProvider(Responder responder) : responder_(std::move(responder)) {}
 
-  ar::AssistantMessage Stream(const ar::ModelConfig& /*model*/, const ar::Context& context,
+  ar::AssistantMessage Stream(const ar::ModelConfig& model, const ar::Context& context,
                               const ar::StreamCallbacks& callbacks) override {
     const int call = ++calls_;
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      models_.push_back(model);
       requests_.push_back(context);
     }
     return responder_(call, context, callbacks);
@@ -135,11 +136,17 @@ class FakeProvider : public ar::Provider {
     return requests_;
   }
 
+  std::vector<ar::ModelConfig> models() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return models_;
+  }
+
  private:
   Responder responder_;
   std::atomic<int> calls_{0};
   mutable std::mutex mutex_;
   std::vector<ar::Context> requests_;
+  std::vector<ar::ModelConfig> models_;
 };
 
 FakeProvider::Responder AlwaysAnswer(std::string text) {
@@ -442,6 +449,21 @@ TEST(SegmentCoordinatorTest, ProfileOffLeavesTheCallToTheDefaultPath) {
   Harness switched_off(AlwaysAnswer(ValidAnswer()),
                        [](CoordinatorOptions& o) { o.background_compaction = false; });
   EXPECT_FALSE(switched_off.coordinator->BeforeLlm(switched_off.Call("s", "t1", context)).has_value());
+}
+
+TEST(SegmentCoordinatorTest, CheckpointRequestUsesTheReferenceOutputBudget) {
+  Harness harness(AlwaysAnswer(ValidAnswer()));
+  harness.route.model.context_window = 200000;
+  harness.route.model.max_tokens = 100000;
+  ar::Context context = MakeContext(HistoryOfRequestTokens(5000));
+
+  harness.coordinator->CompactManual(harness.Call("s", "t1", context), context.messages.size());
+
+  const std::vector<ar::ModelConfig> models = harness.provider->models();
+  ASSERT_EQ(models.size(), 1u);
+  // min(max(4/5 * 16384, 1/8 * 200000), configured 100000)
+  EXPECT_EQ(models.front().max_tokens, 25000);
+  EXPECT_EQ(harness.route.model.max_tokens, 100000);
 }
 
 TEST(SegmentCoordinatorTest, UnderTheHardLineTheRequestIsSentAsItIs) {

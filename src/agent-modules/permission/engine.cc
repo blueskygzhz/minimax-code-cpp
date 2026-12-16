@@ -158,13 +158,40 @@ Decision Engine::Check(const std::string& tool_name, const nlohmann::json& input
                     SerializeRuleValue(rule->value),
                 true);
   }
+  const bool has_checker = IsFsTool(tool_name) || tool_name == "bash";
+  Decision checker;
+  if (IsFsTool(tool_name)) {
+    checker = CheckFs(tool_name, input);
+  } else if (tool_name == "bash") {
+    checker = CheckBash(input);
+  }
+  // Host-level checker denials remain authoritative even when ordinary
+  // permission enforcement is disabled.
+  if (has_checker && checker.behavior == Behavior::kDeny) return checker;
   if (context_.mode == Mode::kOff) {
     return Make(Behavior::kAllow, "mode", "Permission checks are off.");
   }
+
   if (rule != nullptr && rule->behavior == Behavior::kAsk) {
     return Make(Behavior::kAsk, "rule",
                 std::string("Matched ") + RuleSourceName(rule->source) + " permission rule " +
                     SerializeRuleValue(rule->value));
+  }
+  if (has_checker && checker.behavior == Behavior::kAsk && checker.bypass_immune) {
+    return checker;
+  }
+  if (has_checker && checker.behavior == Behavior::kAsk) {
+    if (context_.mode == Mode::kBypassPermissions) {
+      return Make(Behavior::kAllow, "mode",
+                  "Permission mode bypassPermissions allows the call.");
+    }
+    if (rule != nullptr && rule->behavior == Behavior::kAllow &&
+        rule->value.matcher.kind != MatcherKind::kTool) {
+      return Make(Behavior::kAllow, "rule",
+                  std::string("Matched ") + RuleSourceName(rule->source) + " permission rule " +
+                      SerializeRuleValue(rule->value));
+    }
+    return checker;
   }
   if (context_.mode == Mode::kBypassPermissions) {
     return Make(Behavior::kAllow, "mode", "Permission mode bypassPermissions allows the call.");
@@ -174,9 +201,7 @@ Decision Engine::Check(const std::string& tool_name, const nlohmann::json& input
                 std::string("Matched ") + RuleSourceName(rule->source) + " permission rule " +
                     SerializeRuleValue(rule->value));
   }
-
-  if (IsFsTool(tool_name)) return CheckFs(tool_name, input);
-  if (tool_name == "bash") return CheckBash(input);
+  if (has_checker) return checker;
   return CheckGeneric(tool_name);
 }
 
@@ -247,16 +272,19 @@ Decision Engine::CheckBash(const nlohmann::json& input) const {
   }
   for (const std::string& target : WriteTargets(command)) {
     if (target.empty() || target == "/dev/null") continue;
-    if (IsSensitivePath(target)) {
-      return Make(Behavior::kDeny, "sensitivePath",
-                  "The command writes to a sensitive path: " + target, true);
-    }
     const fs::path resolved = ResolvePath(context_.working_directory, target);
-    bool allowed_root = IsWithin(context_.working_directory, resolved);
-    for (const fs::path& root : context_.allowed_working_paths) {
-      if (IsWithin(root, resolved)) allowed_root = true;
+    std::vector<fs::path> identities;
+    if (!ResolvePathIdentities(resolved, identities)) {
+      return Make(Behavior::kAsk, "pathValidation",
+                  "The command write target could not be resolved safely: " + target);
     }
-    if (!allowed_root) {
+    for (const fs::path& identity : identities) {
+      if (IsSensitivePath(identity.generic_string())) {
+        return Make(Behavior::kDeny, "sensitivePath",
+                    "The command writes to a sensitive path: " + target, true);
+      }
+    }
+    if (!AreWithinAllowedRoots(identities, context_)) {
       return Make(Behavior::kAsk, "pathValidation",
                   "The command writes outside the workspace: " + target);
     }
