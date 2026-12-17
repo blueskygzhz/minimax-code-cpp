@@ -91,14 +91,24 @@ struct McpServerConfig {
   int timeout_seconds = 30;
 };
 
+// One external ACP agent from the `acpAgents` mapping; the `acp` tool launches it over stdio.
+struct AcpAgentConfig {
+  std::string name;
+  std::string command;
+  std::vector<std::string> args;
+  std::string cwd;
+};
+
 struct Config {
   std::string model;  // "provider/model"
   // The checkpoint request shape; the reference default is shared_prefix.
   std::string compaction_request_shape = "shared_prefix";
+  bool ptc_enabled = false;
   protocol::PermissionMode permission = protocol::PermissionMode::kSmart;
   std::map<std::string, ProviderConfig> providers;
   std::vector<HookConfig> hooks;
   std::vector<McpServerConfig> mcp_servers;
+  std::vector<AcpAgentConfig> acp_agents;
   std::string source_path;  // empty for defaults
 };
 

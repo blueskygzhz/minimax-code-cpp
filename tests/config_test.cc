@@ -108,6 +108,43 @@ TEST_F(ConfigTest, ParsesMcpServers) {
   EXPECT_EQ(config.mcp_servers[0].timeout_seconds, 12);
 }
 
+TEST_F(ConfigTest, ParsesAcpAgents) {
+  const std::string yaml =
+      "acpAgents:\n"
+      "  helper:\n"
+      "    command: ./build/mcode\n"
+      "    args:\n"
+      "      - acp\n"
+      "    cwd: /tmp/work\n";
+  const fs::path path = root_ / "config.yaml";
+  {
+    std::ofstream out(path);
+    out << yaml;
+  }
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  ASSERT_EQ(config.acp_agents.size(), 1u);
+  EXPECT_EQ(config.acp_agents[0].name, "helper");
+  EXPECT_EQ(config.acp_agents[0].command, "./build/mcode");
+  ASSERT_EQ(config.acp_agents[0].args.size(), 1u);
+  EXPECT_EQ(config.acp_agents[0].args[0], "acp");
+  EXPECT_EQ(config.acp_agents[0].cwd, "/tmp/work");
+}
+
+TEST_F(ConfigTest, ParsesBetaPtcFlag) {
+  const fs::path path = root_ / "config.yaml";
+  std::ofstream(path) << "beta:\n  ptc: true\n";
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_TRUE(config.ptc_enabled);
+
+  std::ofstream(path) << "beta:\n  ptc: false\n";
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_FALSE(config.ptc_enabled);
+}
+
 TEST_F(ConfigTest, RejectsInvalidIndentation) {
   nlohmann::json document;
   std::string error;

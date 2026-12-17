@@ -22,11 +22,13 @@
 #include "agent-modules/skills/registry.h"
 #include "shared/jsonl.h"
 #include "agent-tools/builtin_tools.h"
+#include "agent-tools/ptc_tool.h"
 #include "agent-modules/context-manager/compaction.h"
 #include "agent-modules/segment-compaction/coordinator.h"
 #include "agent-modules/context-manager/manager.h"
 #include "agent-modules/context-manager/provider_budget.h"
 #include "agent-modules/context-manager/summarizer.h"
+#include "agent-modules/acp-tool/acp_tool.h"
 #include "agent-modules/mcp/client.h"
 #include "agent-modules/mcp/tool.h"
 #include "agent-modules/mcp/tool_name.h"
@@ -488,8 +490,28 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   }
 
   // --- Tools, permission, turn ----------------------------------------------
+  // ACP tool (agent-modules/acp-tool): when config.yaml lists `acpAgents`, the model can prompt
+  // each configured external ACP agent over stdio with the `acp` tool.
+  std::unique_ptr<agent_modules::acp_tool::AcpRuntime> acp_runtime;
+  if (!config_.acp_agents.empty()) {
+    std::vector<agent_modules::acp_tool::AcpAgent> agents;
+    for (const config::AcpAgentConfig& configured : config_.acp_agents) {
+      agent_modules::acp_tool::AcpAgent agent;
+      agent.name = configured.name;
+      agent.argv.push_back(configured.command);
+      agent.argv.insert(agent.argv.end(), configured.args.begin(), configured.args.end());
+      agent.cwd = configured.cwd;
+      agents.push_back(std::move(agent));
+    }
+    acp_runtime =
+        std::make_unique<agent_modules::acp_tool::AcpRuntime>(std::move(agents));
+  }
   ac::ToolRegistry tools;
   agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id);
+  if (acp_runtime != nullptr) {
+    tools.Add(agent_modules::acp_tool::MakeAcpTool(acp_runtime.get(), request.workspace.string(),
+                                                   cancel));
+  }
   // Delegation (packages/agent-tools/src/desktop/local-task.ts): the child Agent
   // belongs to this Session and reports back into this Turn. task_query,
   // task_output, task_stop and task_append address the handle it leaves behind.
@@ -625,12 +647,22 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   skills_options.render.context_window_tokens = model.context_window;
   host_extensions.push_back(agent_extension::SkillsExtension(skills_options));
 
+  const bool ptc_enabled = request.ptc_enabled.value_or(config_.ptc_enabled);
   // Permission: rules and checkers, unless the host supplies its own gate (ACP).
   // A headless Run cannot prompt, so an ASK decision fails closed with the
-  // refusal text the exec host has always shown.
+  // refusal text the exec host has always shown. run_code itself admits the
+  // isolated guest; every child still passes through this same gate.
   if (!request.authorize) {
     agent_extension::PermissionExtensionOptions permission_options;
-    permission_options.decide = [&gate](const agent_extension::PermissionToolCallSummary& summary) {
+    permission_options.decide = [&gate, ptc_enabled](
+                                   const agent_extension::PermissionToolCallSummary& summary) {
+      if (ptc_enabled && summary.tool_name == "run_code") {
+        agent_modules::permission::Decision decision;
+        decision.behavior = agent_modules::permission::Behavior::kAllow;
+        decision.reason_type = "ptcAdmission";
+        decision.reason = "PTC child calls are checked individually.";
+        return decision;
+      }
       agent_core::ToolDefinition definition;
       definition.name = summary.tool_name;
       return gate.Check(definition, summary.input);
@@ -823,6 +855,20 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   for (std::unique_ptr<agent_core::Tool>& tool : extensions.Tools(turn_ctx)) {
     tools.Add(std::move(tool));
   }
+  std::optional<std::int64_t> ptc_turn_deadline_ms;
+  if (ptc_enabled && !IsLightweightRootSession(session)) {
+    std::vector<std::string> child_names;
+    for (agent_core::Tool* tool : tools.All()) {
+      if (tool->Definition().name == "run_code") continue;
+      if (std::find(child_names.begin(), child_names.end(), tool->Definition().name) ==
+          child_names.end()) {
+        child_names.push_back(tool->Definition().name);
+      }
+    }
+    tools.SetAllModelVisibility(false);
+    tools.Add(agent_tools::MakeRunCodeTool(request.workspace, std::move(child_names), cancel,
+                                           &ptc_turn_deadline_ms));
+  }
 
   // Assembly: system-prompt contributions append to the identity prompt, and
   // each reminder provider adds one `<system-reminder>` block ahead of the prompt.
@@ -856,10 +902,20 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   };
   turn_options.turn_id = outcome.ids.turn_id;
   turn_options.take_steering = request.take_steering;
-  // Without a host gate, the permission extension above decides every call.
-  turn_options.authorize = request.authorize;
+  // run_code admission is covered by PTC's policy; the host gate still authorizes
+  // each child tool through the ordinary lifecycle callback.
+  if (request.authorize) {
+    const auto authorize = request.authorize;
+    turn_options.authorize = [authorize, ptc_enabled](
+                                 const agent_core::ToolDefinition& definition,
+                                 const nlohmann::json& arguments, std::string& deny_reason) {
+      if (ptc_enabled && definition.name == "run_code") return true;
+      return authorize(definition, arguments, deny_reason);
+    };
+  }
   if (request.timeout_ms) {
-    turn_options.deadline_ms = ar::NowMillis() + *request.timeout_ms;
+    ptc_turn_deadline_ms = ar::NowMillis() + *request.timeout_ms;
+    turn_options.deadline_ms = ptc_turn_deadline_ms;
   }
 
   if (lightweight_root) context.system_prompt = kLightweightSystemPrompt;

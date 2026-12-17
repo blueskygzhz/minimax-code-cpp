@@ -1,5 +1,10 @@
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -9,6 +14,7 @@
 #include "agent-tools/builtin_tools.h"
 #include "agent-tools/fs_util.h"
 #include "agent-tools/permission.h"
+#include "agent-tools/ptc_tool.h"
 #include "agent-modules/permission/rule_model.h"
 
 namespace mcode::agent_tools {
@@ -16,6 +22,29 @@ namespace fs = std::filesystem;
 namespace {
 
 using nlohmann::json;
+
+class ScopedEnv {
+ public:
+  explicit ScopedEnv(std::string name) : name_(std::move(name)) {
+    if (const char* value = std::getenv(name_.c_str()); value != nullptr) {
+      had_previous_ = true;
+      previous_ = value;
+    }
+  }
+  ~ScopedEnv() {
+    if (had_previous_) {
+      setenv(name_.c_str(), previous_.c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  void Set(const std::string& value) { setenv(name_.c_str(), value.c_str(), 1); }
+
+ private:
+  std::string name_;
+  std::string previous_;
+  bool had_previous_ = false;
+};
 
 class ToolsTest : public ::testing::Test {
  protected:
@@ -533,6 +562,147 @@ TEST_F(ToolsTest, GlobsAndSensitivePaths) {
   EXPECT_TRUE(PermissionGate::IsSensitivePath("pkg/.env.local"));
   EXPECT_TRUE(PermissionGate::IsSensitivePath("cert.pem"));
   EXPECT_FALSE(PermissionGate::IsSensitivePath("src/main.cc"));
+}
+
+TEST_F(ToolsTest, RunCodeCatalogExcludesDirectOnlyTools) {
+  auto tool = MakeRunCodeTool(root_, {"read", "ask_user", "task", "wrap_up", "write"});
+
+  EXPECT_EQ(tool->Definition().execution_mode, agent_core::ToolExecutionMode::kSequential);
+  EXPECT_NE(tool->Definition().description.find("Available child tools: read, write."),
+            std::string::npos);
+  EXPECT_EQ(tool->Definition().description.find("ask_user"), std::string::npos);
+  EXPECT_EQ(tool->Definition().description.find("task"), std::string::npos);
+  EXPECT_EQ(tool->Definition().description.find("wrap_up"), std::string::npos);
+}
+
+TEST_F(ToolsTest, RunCodeRequiresValidArgumentsAndActiveTurn) {
+  auto tool = MakeRunCodeTool(root_, {"read"});
+
+  const agent_core::ToolResult invalid = tool->Execute(json::object());
+  EXPECT_TRUE(invalid.is_error);
+  EXPECT_EQ(invalid.error_code, "PTC_INVALID_ARGUMENT");
+
+  const agent_core::ToolResult unavailable =
+      tool->Execute(json{{"code", "return 1;"}, {"description", "test"}});
+  EXPECT_TRUE(unavailable.is_error);
+  EXPECT_EQ(unavailable.error_code, "PTC_UNAVAILABLE");
+}
+
+TEST_F(ToolsTest, RunCodeHonorsExpiredTurnDeadlineBeforeStartingWorker) {
+  ScopedEnv node("MINIMAX_NODE");
+  node.Set("/missing/ptc-node");
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+  const std::optional<std::int64_t> deadline(now - 1);
+  auto tool = MakeRunCodeTool(root_, {"read"}, nullptr, &deadline);
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "return 1;"}, {"description", "expired deadline"}});
+  EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.error_code, "wall_clock_exceeded");
+}
+
+TEST_F(ToolsTest, RunCodeCapsWorkerWallClockToTurnDeadline) {
+  Write("ptc-deadline-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "case \"$start\" in *'\"maxWallClockMs\":1'*) value=turn-clamped ;; *) value=not-clamped ;; esac\n"
+        "printf '{\"type\":\"completed\",\"valueJson\":\"%s\"}\\n' \"$value\"\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-deadline-worker.sh").string());
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count();
+  const std::optional<std::int64_t> deadline(now + 1'800'000);
+  auto tool = MakeRunCodeTool(root_, {}, nullptr, &deadline);
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
+
+  const agent_core::ToolResult result = tool->Execute(
+      json{{"code", "return 1;"}, {"description", "bounded deadline"},
+           {"timeout_ms", 3'600'000}});
+  EXPECT_FALSE(result.is_error);
+  EXPECT_EQ(result.text, "turn-clamped");
+}
+
+TEST_F(ToolsTest, RunCodeStopsDispatchingChildrenAfterCancellation) {
+  Write("ptc-cancel-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-1\",\"name\":\"read\",\"argsJson\":\"{}\"}'\n"
+        "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-2\",\"name\":\"read\",\"argsJson\":\"{}\"}'\n"
+        "IFS= read -r reply\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-cancel-worker.sh").string());
+  std::atomic<bool> cancelled{false};
+  auto tool = MakeRunCodeTool(root_, {"read"}, &cancelled);
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  int child_calls = 0;
+  nested->SetNestedToolExecutor([&](const std::string&, const json&) {
+    ++child_calls;
+    cancelled.store(true);
+    return json{{"status", "complete"}, {"isError", false}, {"output", "done"}};
+  });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "await Promise.all([tools.read(), tools.read()]);"},
+                         {"description", "cancel pending children"}});
+  EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.error_code, "cancelled");
+  EXPECT_EQ(child_calls, 1);
+}
+
+TEST_F(ToolsTest, RunCodeHostBridgeAuthorizesOnlyCataloguedChildTools) {
+  Write("ptc-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"console\",\"text\":\"hello\",\"truncated\":true}'\n"
+        "case \"$start\" in *deny*) name=ask_user ;; *) name=read ;; esac\n"
+        "printf '{\"type\":\"tool_call\",\"requestId\":\"ptc-1\",\"name\":\"%s\",\"argsJson\":\"{}\"}\\n' \"$name\"\n"
+        "IFS= read -r reply\n"
+        "case \"$reply\" in *PTC_TOOL_NOT_FOUND*) printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"2\",\"droppedUndefinedPaths\":[\"$.missing\"],\"droppedUndefinedCount\":1}' ;; *) printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"1\",\"droppedUndefinedPaths\":[\"$.missing\"],\"droppedUndefinedCount\":1}' ;; esac\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-worker.sh").string());
+
+  auto tool = MakeRunCodeTool(root_, {"read", "ask_user"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  int child_calls = 0;
+  nested->SetNestedToolExecutor([&](const std::string&, const json&) {
+    ++child_calls;
+    return json{{"status", "complete"}, {"isError", false}, {"output", "read result"}};
+  });
+
+  const std::string dropped_note =
+      "PTC return value dropped undefined fields: $.missing (up to 5 listed).\n";
+  const std::string console_prefix =
+      "<ptc_console>\nhello\n[console output truncated: showing the first 5 bytes]\n</ptc_console>\n";
+  const agent_core::ToolResult denied =
+      tool->Execute(json{{"code", "deny"}, {"description", "deny direct-only child"}});
+  EXPECT_FALSE(denied.is_error);
+  EXPECT_EQ(denied.text, dropped_note + console_prefix + "2");
+  EXPECT_EQ(child_calls, 0);
+
+  const agent_core::ToolResult allowed =
+      tool->Execute(json{{"code", "allow"}, {"description", "call catalogued child"}});
+  EXPECT_FALSE(allowed.is_error);
+  EXPECT_EQ(allowed.text, dropped_note + console_prefix + "1");
+  EXPECT_EQ(child_calls, 1);
 }
 
 }  // namespace

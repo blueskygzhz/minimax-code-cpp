@@ -5,8 +5,10 @@
 // implementation. Hosts own the registry; the turn runner only executes calls
 // through the injected authorizer and registry.
 
+#include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -45,9 +47,20 @@ class Tool {
   virtual ToolResult Execute(const nlohmann::json& arguments) = 0;
 };
 
+using NestedToolExecutor =
+    std::function<nlohmann::json(const std::string&, const nlohmann::json&)>;
+
+class NestedTool {
+ public:
+  virtual ~NestedTool() = default;
+  virtual void SetNestedToolExecutor(NestedToolExecutor executor) = 0;
+};
+
 class ToolRegistry {
  public:
   void Add(std::unique_ptr<Tool> tool);
+  void SetModelVisibility(const std::string& name, bool visible);
+  void SetAllModelVisibility(bool visible);
   Tool* Find(const std::string& name) const;
   std::vector<Tool*> All() const;
   std::vector<agent_runtime::ToolSpec> Specs() const;
@@ -56,6 +69,7 @@ class ToolRegistry {
  private:
   std::vector<std::unique_ptr<Tool>> tools_;
   std::map<std::string, Tool*> by_name_;
+  std::set<std::string> hidden_from_model_;
 };
 
 // Returns true when the call may run. `deny_reason` is shown to the model as

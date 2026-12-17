@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "agent-core/loop_guard.h"
+#include "shared/uuid.h"
 
 namespace mcode::agent_core {
 namespace fs = std::filesystem;
@@ -494,7 +495,125 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
         tool_result.text = deny_reason.empty() ? "Permission denied for " + call->name : deny_reason;
         tool_result.is_error = true;
       } else {
-        ToolResult output = tool->Execute(extension_args);
+        auto* nested_tool = dynamic_cast<NestedTool*>(tool);
+        if (nested_tool != nullptr) {
+          nested_tool->SetNestedToolExecutor([&](const std::string& nested_name,
+                                                  const nlohmann::json& nested_args) {
+            Tool* child = tools.Find(nested_name);
+            const std::string child_id = shared::NewUuid();
+            if (child == nullptr || child == tool ||
+                dynamic_cast<NestedTool*>(child) != nullptr) {
+              return nlohmann::json{
+                  {"status", "failed"},
+                  {"isError", true},
+                  {"data", nlohmann::json::object()},
+                  {"error", {{"code", "PTC_TOOL_NOT_FOUND"},
+                              {"message", "Tool is not available to PTC: " + nested_name},
+                              {"toolCallId", child_id}}}};
+            }
+
+            ar::ToolCallBlock child_call{child_id, nested_name, nested_args};
+            if (events.on_tool_start) events.on_tool_start(child_call);
+            ar::ToolResultMessage child_result;
+            child_result.tool_call_id = child_id;
+            child_result.tool_name = nested_name;
+            child_result.timestamp_ms = ar::NowMillis();
+            nlohmann::json child_extension_args = nested_args;
+            agent_extension::ToolCallCtx child_extension_call;
+            child_extension_call.turn = extension_turn;
+            child_extension_call.tool_call_id = child_id;
+            child_extension_call.tool_name = nested_name;
+            child_extension_call.args = &child_extension_args;
+            child_extension_call.definition = &child->Definition();
+            child_extension_call.assistant_message = &message;
+            std::string child_deny_reason;
+            std::string child_error_code = "PTC_TOOL_EXECUTION_FAILED";
+            bool child_blocked = false;
+            if (options.extensions != nullptr) {
+              const agent_extension::ToolDecision decision =
+                  options.extensions->BeforeToolCall(child_extension_call);
+              if (decision.block) {
+                child_blocked = true;
+                child_error_code = decision.permission_blocked ? "PTC_PERMISSION_DENIED"
+                                                               : "PTC_TOOL_BLOCKED";
+                child_deny_reason = decision.reason;
+              }
+            }
+            if (options.hooks != nullptr && !options.hooks->empty()) {
+              plugin_hooks::Outcome pre = options.hooks->Run(
+                  protocol::HookEvent::kPreToolUse, nested_name,
+                  plugin_hooks::Payload(protocol::HookEvent::kPreToolUse, options.session_id,
+                                        nested_name, nested_args, nlohmann::json(), ""),
+                  options.cwd);
+              if (pre.blocked) {
+                if (!child_blocked) {
+                  child_error_code = "PTC_TOOL_BLOCKED";
+                  child_deny_reason = pre.reason;
+                }
+                child_blocked = true;
+              }
+              ApplyHookSideEffects(pre, events, &context);
+            }
+            if (child_blocked) {
+              child_result.text = "Child tool call was blocked: " + child_deny_reason;
+              child_result.is_error = true;
+            } else if (options.authorize &&
+                       !options.authorize(child->Definition(), child_extension_args,
+                                          child_deny_reason)) {
+              child_error_code = "PTC_PERMISSION_DENIED";
+              child_result.text = child_deny_reason.empty()
+                                      ? "Permission denied for " + nested_name
+                                      : child_deny_reason;
+              child_result.is_error = true;
+            } else {
+              ToolResult child_output = child->Execute(child_extension_args);
+              child_result.text = std::move(child_output.text);
+              child_result.is_error = child_output.is_error;
+              child_error_code = child_output.error_code.empty()
+                                     ? "PTC_TOOL_EXECUTION_FAILED"
+                                     : child_output.error_code;
+              if (child_output.terminate) child_result.is_error = false;
+            }
+            if (options.extensions != nullptr) {
+              const std::optional<std::string> replacement =
+                  options.extensions->AfterToolCall(child_extension_call, child_result.text,
+                                                    child_result.is_error);
+              if (replacement) child_result.text = *replacement;
+            }
+            if (options.hooks != nullptr && !options.hooks->empty()) {
+              plugin_hooks::Outcome post = options.hooks->Run(
+                  protocol::HookEvent::kPostToolUse, nested_name,
+                  plugin_hooks::Payload(protocol::HookEvent::kPostToolUse, options.session_id,
+                                        nested_name, nested_args,
+                                        nlohmann::json{{"text", child_result.text},
+                                                       {"is_error", child_result.is_error}},
+                                        ""),
+                  options.cwd);
+              ApplyHookSideEffects(post, events, &context);
+            }
+            if (events.on_tool_end) events.on_tool_end(child_result);
+            const bool failed = child_result.is_error;
+            nlohmann::json projected{{"status", failed ? "failed" : "complete"},
+                                     {"isError", failed},
+                                     {"output", child_result.text},
+                                     {"data", nlohmann::json::object()},
+                                     {"truncation", {{"truncated", "unknown"}}}};
+            if (failed) {
+              projected["error"] = {{"code", child_error_code},
+                                    {"message", child_result.text},
+                                    {"toolCallId", child_id}};
+            }
+            return projected;
+          });
+        }
+        ToolResult output;
+        try {
+          output = tool->Execute(extension_args);
+        } catch (...) {
+          if (nested_tool != nullptr) nested_tool->SetNestedToolExecutor({});
+          throw;
+        }
+        if (nested_tool != nullptr) nested_tool->SetNestedToolExecutor({});
         tool_result.text = std::move(output.text);
         tool_result.is_error = output.is_error;
         terminate = output.terminate;

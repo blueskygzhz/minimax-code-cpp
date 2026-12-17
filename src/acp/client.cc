@@ -120,6 +120,9 @@ nlohmann::json ClientConnection::Prompt(const nlohmann::json& params) {
 }
 
 void ClientConnection::Cancel(const std::string& session_id) {
+  // Serialized with Close so a notification is never written to a stream being closed.
+  std::lock_guard<std::mutex> lock(close_mutex_);
+  if (closed_.load()) return;
   connection_->Notify(method::kSessionCancel, nlohmann::json{{"sessionId", session_id}});
 }
 

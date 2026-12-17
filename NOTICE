@@ -39,6 +39,14 @@ repository):
     desktop/local-sensitive.ts           packages/agent-tools/src/
     permissions/rules.ts (shape)         packages/local-runtime/src/
 
+  PTC / run_code/
+    runner/ptc/run-code-tool.ts,          packages/harness/src/agent-host/
+    runner/ptc/quickjs-runtime.ts         packages/harness/src/agent-host/
+    execution/ptc/contracts.ts,           packages/harness/src/agent-host/
+    execution/ptc/quickjs-executor.ts     packages/harness/src/agent-host/
+    execution/ptc/child/subcall-scheduler.ts,
+    execution/ptc/child/tool-bridge.ts    packages/harness/src/agent-host/
+
   local-runtime-v2/
     persistence/layout/v2-*.ts           packages/local-runtime/src/
     application session/turn services    packages/local-runtime-v2/src/
@@ -55,3 +63,6 @@ Third-party libraries fetched at configure time (see CMakeLists.txt):
   - nlohmann/json 3.11.3 (MIT)
   - cpp-httplib 0.18.3 (MIT)
   - GoogleTest 1.14.0 (BSD-3-Clause), tests only
+
+Optional PTC worker dependency (see package-lock.json):
+  - quickjs-emscripten 0.31.0 and its pinned WASM/runtime packages

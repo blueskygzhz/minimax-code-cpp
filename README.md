@@ -18,10 +18,12 @@ mechanical translation of a TS module, but each directory has the same owner and
 See [NOTICE](NOTICE) for the exact upstream files that were ported.
 
 Not included: the interactive TUI, the JavaScript plugin runtime, process sandboxing, OAuth
-and managed accounts, cloud/browser tools, image/PDF/video prompt input, PTC (`run_code`), the
-advisor model and the LLM permission classifier. The headless port includes local sub-agents,
-default checkpoint compaction and an opt-in reduced segment-compaction profile; these do not
-make the full desktop/runtime feature set equivalent. Remaining differences are listed below.
+and managed accounts, cloud/browser tools, image/PDF/video prompt input, the advisor model and
+the LLM permission classifier. An opt-in experimental PTC (`run_code`) path executes JavaScript
+in an isolated QuickJS-WASM worker; it is not yet feature-equivalent to the TypeScript runtime.
+The headless port also includes local sub-agents, default checkpoint compaction and an opt-in
+reduced segment-compaction profile; these do not make the full desktop/runtime feature set
+equivalent. Remaining differences are listed below.
 
 ## Layout
 
@@ -48,6 +50,9 @@ make the full desktop/runtime feature set equivalent. Remaining differences are 
 - OpenSSL 1.1 or newer (headers and `libssl`/`libcrypto`). cpp-httplib 0.18 needs `TLS_client_method`.
 - Network access during configure: dependencies are downloaded with FetchContent
   (nlohmann/json, cpp-httplib, GoogleTest). Proxies from `https_proxy` are honored.
+- For PTC (`run_code`): Node.js 16 or newer and `npm ci` at the repository root to install the
+  pinned `quickjs-emscripten` worker dependency. The worker executable can be selected with
+  `MINIMAX_NODE`; `MINIMAX_PTC_WORKER_SCRIPT` can override the worker script path.
 
 ## Build
 
@@ -126,6 +131,7 @@ binary.
 | `--mode standard\|lightweight` | context mode; `lightweight` requires a new Session |
 | `--prompt-mode tui\|coding\|work` | identity prompt |
 | `--session <id>` / `--continue` | resume a Session, or the latest one in `--cwd` |
+| `--ptc` / `--no-ptc` | enable or disable experimental PTC for this Run |
 | `--config <path>` | explicit `config.yaml` (JSON is accepted too) |
 | `--permission smart\|full\|off` | permission policy |
 | `--timeout <duration>` | `30s`, `2m`, `1h` |
@@ -173,6 +179,9 @@ providers:
 permission:
   mode: smart
 
+beta:
+  ptc: false
+
 hooks:
   - event: PreToolUse
     match: bash
@@ -209,6 +218,7 @@ The ledger is loaded before a resumed Run and appended after each turn, so `--se
 | `bash` | `command`, `description`, `timeout_ms` (default 120s, max 300s); `/bin/sh -c`, own process group; `run_in_background` starts a `background-task` job and returns its id |
 | `grep` | `pattern`, `path`, `glob`, `output_mode` (`files_with_matches`/`content`/`count`), `ignoreCase`, `literal`, `context`, `limit`, `offset`; in-process `std::regex` |
 | `glob` | `pattern`, `path`, `include_ignored`, `limit` (200), `offset`, `sort` (`none`/`modified`) |
+| `run_code` | Experimental, opt-in JavaScript execution in an isolated QuickJS-WASM worker; requires Node.js 16+ and the pinned npm dependency. Child calls are subject to normal host authorization, but full TypeScript PTC parity is not implemented. |
 
 Turns with a delegation runtime additionally expose `task`, `task_query`, `task_output`,
 `task_stop`, and `task_append` for local sub-agent runs. Differences from the reference: `grep`/`glob` use
@@ -283,6 +293,10 @@ Known reduced behavior:
   host supplies no usage history, and does not provide a skill-match reminder matcher.
 - Tool-output budgeting supports per-tool/sensitive options, but the local host uses its global
   64 KiB inline limit and 2 KiB fallback preview. The web-search budget is currently inert.
+- PTC is experimental: child calls are handled synchronously, so `Promise.all` does not provide
+  upstream's concurrent/sequential scheduler semantics. The worker also lacks batch-shared
+  deadlines, complete child-result projection and PTC retained facts/store/artifact delivery; a
+  synchronous child tool cannot be interrupted until its own execution returns.
 
 ## SDK
 

@@ -76,7 +76,7 @@ void PrintAcpUsage(std::ostream& out) {
          "  --system-prompt-file <path>        read the replacement prompt from a file\n"
          "  --append-system-prompt <text>      append text after the identity prompt\n"
          "  --append-system-prompt-file <path> read the appended text from a file\n"
-         "  --ptc / --no-ptc                   accepted for launcher compatibility\n"
+         "  --ptc / --no-ptc                   enable or disable PTC for this server\n"
          "  -h, --help        show this help\n";
 }
 
@@ -88,7 +88,7 @@ int ServeAcp(const std::string& profile, const std::string& config_path, std::is
 int ServeAcpWithPrompts(const std::string& profile, const std::string& config_path,
                         const std::string& system_prompt, const std::string& append_system_prompt,
                         std::istream& in, std::ostream& out, std::ostream& err,
-                        const std::atomic<bool>* cancel) {
+                        const std::atomic<bool>* cancel, std::optional<bool> ptc_enabled) {
   std::string data_dir_error;
   // `default` is the unnamed profile: ~/.minimax, as in packages/config data-dir.
   const std::optional<std::string> profile_option =
@@ -107,6 +107,7 @@ int ServeAcpWithPrompts(const std::string& profile, const std::string& config_pa
     err << "mcode acp failed: " << error << "\n";
     return kExitConfig;
   }
+  if (ptc_enabled) runtime_config.ptc_enabled = *ptc_enabled;
 
   app::SessionStore store(config::ResolveRuntimePaths(data_dir));
   acp::ServerOptions options;
@@ -129,6 +130,7 @@ int RunAcpCommand(const std::vector<std::string>& args, std::istream& in, std::o
   std::string system_prompt_file;
   std::string append_system_prompt;
   std::string append_system_prompt_file;
+  std::optional<bool> ptc_enabled;
   for (std::size_t i = 0; i < args.size(); ++i) {
     std::string arg = args[i];
     std::optional<std::string> inline_value;
@@ -180,8 +182,14 @@ int RunAcpCommand(const std::vector<std::string>& args, std::istream& in, std::o
       if (!take(append_system_prompt_file)) return kExitInvocation;
       continue;
     }
-    // The launcher passes these through; this build has no PTC tool surface.
-    if (arg == "--ptc" || arg == "--no-ptc") continue;
+    if (arg == "--ptc" || arg == "--no-ptc") {
+      if (inline_value) {
+        err << "mcode acp failed: " << arg << " does not take a value\n";
+        return kExitInvocation;
+      }
+      ptc_enabled = arg == "--ptc";
+      continue;
+    }
     err << "mcode acp failed: unknown option " << arg << "\n";
     return kExitInvocation;
   }
@@ -225,7 +233,7 @@ int RunAcpCommand(const std::vector<std::string>& args, std::istream& in, std::o
   std::signal(SIGINT, HandleAcpSignal);
   std::signal(SIGTERM, HandleAcpSignal);
   return ServeAcpWithPrompts(profile, config_path, system_prompt, append_system_prompt, in, out,
-                             err, &g_acp_cancel);
+                             err, &g_acp_cancel, ptc_enabled);
 }
 
 }  // namespace mcode::tui

@@ -115,6 +115,12 @@ bool ParseExecArgs(const std::vector<std::string>& args, RawExecOptions& out,
       out.session = value;
     } else if (arg == "--continue") {
       out.continue_session = true;
+    } else if (arg == "--ptc" || arg == "--no-ptc") {
+      if (inline_value) {
+        error = InvocationError(arg + " does not take a value.");
+        return false;
+      }
+      out.ptc_enabled = arg == "--ptc";
     } else if (arg == "--config") {
       if (!take_value(value)) return false;
       out.config = value;
@@ -432,6 +438,7 @@ bool ResolveInvocation(const RawExecOptions& raw, const std::string& stdin_text,
   // --- paths ----------------------------------------------------------------
   if (raw.session) out.session_id = raw.session;
   out.continue_session = raw.continue_session;
+  out.ptc_enabled = raw.ptc_enabled;
   if (raw.config) out.config_path = fs::path(*raw.config);
   if (raw.output_last_message) out.output_last_message = fs::path(*raw.output_last_message);
   if (raw.diagnostics_dir) out.diagnostics_dir = fs::path(*raw.diagnostics_dir);

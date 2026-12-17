@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <istream>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -24,6 +25,7 @@ int ServeAcp(const std::string& profile, const std::string& config_path, std::is
 int ServeAcpWithPrompts(const std::string& profile, const std::string& config_path,
                         const std::string& system_prompt, const std::string& append_system_prompt,
                         std::istream& in, std::ostream& out, std::ostream& err,
-                        const std::atomic<bool>* cancel);
+                        const std::atomic<bool>* cancel,
+                        std::optional<bool> ptc_enabled = std::nullopt);
 
 }  // namespace mcode::tui

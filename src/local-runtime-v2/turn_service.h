@@ -43,6 +43,7 @@ struct TurnRequest {
   protocol::PermissionMode permission = protocol::PermissionMode::kSmart;
   protocol::ContextMode context_mode = protocol::ContextMode::kStandard;
   protocol::PromptMode prompt_mode = protocol::PromptMode::kTui;
+  std::optional<bool> ptc_enabled;
   std::optional<std::int64_t> timeout_ms;
   int max_steps = 50;
   std::int64_t max_tokens = 0;

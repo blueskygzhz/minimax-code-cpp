@@ -93,6 +93,7 @@ add_library(mcode_core STATIC
   src/agent-tools/builtin_tools.cc
   src/agent-tools/fs_util.cc
   src/agent-tools/permission.cc
+  src/agent-tools/ptc_tool.cc
   src/agent-tools/read_tool.cc
   src/agent-tools/search_tools.cc
   src/agent-tools/write_edit_tools.cc
@@ -129,6 +130,8 @@ add_library(mcode_core STATIC
   src/agent-modules/subagent/runtime.cc
   src/agent-modules/subagent/task_tool.cc
   src/agent-modules/subagent/task_description.cc
+  src/agent-modules/acp-tool/runtime.cc
+  src/agent-modules/acp-tool/acp_tool.cc
   src/agent-modules/context-manager/checkpoint_protocol.cc
   src/agent-modules/context-manager/summarizer.cc
   src/agent-modules/conversation-contract/conversation.cc
@@ -187,6 +190,8 @@ add_library(mcode_core STATIC
   src/tui/headless/output.cc
 )
 target_include_directories(mcode_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(mcode_core PRIVATE
+  MCODE_PTC_WORKER_PATH="${CMAKE_CURRENT_SOURCE_DIR}/scripts/ptc/worker.mjs")
 target_compile_options(mcode_core PRIVATE -Wall -Wextra)
 target_link_libraries(mcode_core PUBLIC
   nlohmann_json::nlohmann_json

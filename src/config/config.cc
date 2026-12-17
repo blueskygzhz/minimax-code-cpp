@@ -185,6 +185,24 @@ void ApplyMcpServers(const json& value, Config& config) {
   }
 }
 
+void ApplyAcpAgents(const json& value, Config& config) {
+  if (!value.is_object()) return;
+  for (auto it = value.begin(); it != value.end(); ++it) {
+    if (!it.value().is_object()) continue;
+    AcpAgentConfig agent;
+    agent.name = it.key();
+    agent.command = it.value().value("command", std::string());
+    agent.cwd = it.value().value("cwd", std::string());
+    if (it.value().contains("args") && it.value()["args"].is_array()) {
+      for (const json& arg : it.value()["args"]) {
+        if (arg.is_string()) agent.args.push_back(arg.get<std::string>());
+      }
+    }
+    if (agent.command.empty()) continue;
+    config.acp_agents.push_back(std::move(agent));
+  }
+}
+
 bool ApplyDocument(const json& document, const fs::path& source, Config& config,
                    std::string& error) {
   if (!document.is_object()) {
@@ -202,6 +220,10 @@ bool ApplyDocument(const json& document, const fs::path& source, Config& config,
       config.compaction_request_shape =
           shape == "isolated" ? "isolated" : "shared_prefix";
     }
+  }
+  if (document.contains("beta") && document["beta"].is_object() &&
+      document["beta"].contains("ptc") && document["beta"]["ptc"].is_boolean()) {
+    config.ptc_enabled = document["beta"]["ptc"].get<bool>();
   }
   if (document.contains("permission")) {
     const json& permission = document["permission"];
@@ -223,6 +245,7 @@ bool ApplyDocument(const json& document, const fs::path& source, Config& config,
   }
   if (document.contains("hooks")) ApplyHooks(document["hooks"], config);
   if (document.contains("mcpServers")) ApplyMcpServers(document["mcpServers"], config);
+  if (document.contains("acpAgents")) ApplyAcpAgents(document["acpAgents"], config);
   return true;
 }
 

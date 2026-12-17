@@ -1,0 +1,11 @@
+{
+  "name": "minimax-code-cpp-ptc-runtime",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=16"
+  },
+  "dependencies": {
+    "quickjs-emscripten": "0.31.0"
+  }
+}

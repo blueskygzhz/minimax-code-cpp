@@ -33,6 +33,7 @@ struct RawExecOptions {
   std::string prompt_mode = "tui";
   std::optional<std::string> session;
   bool continue_session = false;
+  std::optional<bool> ptc_enabled;
   std::optional<std::string> config;
   std::string permission = "smart";
   std::optional<std::string> timeout;
@@ -61,6 +62,7 @@ struct ResolvedInvocation {
   std::optional<std::filesystem::path> config_path;
   std::optional<std::string> session_id;
   bool continue_session = false;
+  std::optional<bool> ptc_enabled;
   protocol::PermissionMode permission = protocol::PermissionMode::kSmart;
   protocol::ContextMode context_mode = protocol::ContextMode::kStandard;
   protocol::PromptMode prompt_mode = protocol::PromptMode::kTui;

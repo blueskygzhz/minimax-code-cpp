@@ -88,6 +88,7 @@ void PrintExecUsage(std::ostream& out) {
          "  --prompt-mode <tui|coding|work> prompt mode (default: tui)\n"
          "  --session <id>                 run in an existing Session\n"
          "  --continue                     continue the latest Session in --cwd\n"
+         "  --ptc / --no-ptc               enable or disable PTC for this Run\n"
          "  --config <path>                explicit config.yaml\n"
          "  --permission <smart|full|off>  permission policy (default: smart)\n"
          "  --timeout <duration>           run timeout, e.g. 30s or 2m\n"
@@ -160,6 +161,7 @@ int RunExecCommand(const std::vector<std::string>& args, std::istream& in, std::
   request.permission = invocation.permission;
   request.context_mode = invocation.context_mode;
   request.prompt_mode = invocation.prompt_mode;
+  request.ptc_enabled = invocation.ptc_enabled;
   request.timeout_ms = invocation.timeout_ms;
   request.max_steps = invocation.max_steps;
   request.system_prompt = invocation.system_prompt;

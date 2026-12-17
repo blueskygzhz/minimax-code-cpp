@@ -111,6 +111,23 @@ TEST_F(CliTest, ParsesEveryContractFlag) {
   EXPECT_EQ(raw.prompt_words.front(), "prompt");
 }
 
+TEST_F(CliTest, ParsesPtcEnableAndDisableOverrides) {
+  bool ok = false;
+  RawExecOptions enabled = Parse({"--ptc", "prompt"}, ok);
+  ASSERT_TRUE(ok);
+  ASSERT_TRUE(enabled.ptc_enabled.has_value());
+  EXPECT_TRUE(*enabled.ptc_enabled);
+
+  RawExecOptions disabled = Parse({"--no-ptc", "prompt"}, ok);
+  ASSERT_TRUE(ok);
+  ASSERT_TRUE(disabled.ptc_enabled.has_value());
+  EXPECT_FALSE(*disabled.ptc_enabled);
+
+  RawExecOptions unchanged = Parse({"prompt"}, ok);
+  ASSERT_TRUE(ok);
+  EXPECT_FALSE(unchanged.ptc_enabled.has_value());
+}
+
 TEST_F(CliTest, RejectsInvalidFlags) {
   shared::Error error;
   RawExecOptions raw;

@@ -242,6 +242,31 @@ TEST_F(TurnServiceTest, StandardCodingModeKeepsItsPreparedPromptAndTools) {
   EXPECT_FALSE((*contexts)[0].tools.empty());
 }
 
+TEST_F(TurnServiceTest, ConfiguredAcpAgentsExposeTheAcpTool) {
+  config_.acp_agents.push_back(
+      config::AcpAgentConfig{"helper", "/bin/true", {}, ""});
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+
+  const RunOutcome outcome = service.Run(Request("hello"), agent_core::TurnEvents{}, nullptr);
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  bool found = false;
+  for (const agent_runtime::ToolSpec& tool : (*contexts)[0].tools) {
+    if (tool.name == "acp") {
+      found = true;
+      EXPECT_NE(tool.description.find("Configured ACP agents: helper."), std::string::npos);
+      break;
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
 TEST_F(TurnServiceTest, GlobalAndProjectInstructionsFollowExplicitHierarchyAndPrecedence) {
   const fs::path project_root = root_ / "project";
   const fs::path intermediate = project_root / "packages";
