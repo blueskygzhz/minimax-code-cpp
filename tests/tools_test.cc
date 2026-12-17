@@ -603,7 +603,94 @@ TEST_F(ToolsTest, RunCodeHonorsExpiredTurnDeadlineBeforeStartingWorker) {
   const agent_core::ToolResult result =
       tool->Execute(json{{"code", "return 1;"}, {"description", "expired deadline"}});
   EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.error_code, "PTC_BATCH_EXPIRED");
+  EXPECT_EQ(result.text,
+            "<ptc_error code=\"PTC_BATCH_EXPIRED\">PTC batch deadline has expired.</ptc_error>");
+}
+
+TEST_F(ToolsTest, RunCodeWallClockFailureCarriesUpstreamMessageAndHint) {
+  Write("ptc-timeout-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"failed\",\"error\":{\"code\":\"wall_clock_exceeded\","
+        "\"message\":\"PTC stopped: wall_clock_exceeded.\"}}'\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-timeout-worker.sh").string());
+  auto tool = MakeRunCodeTool(root_, {"read"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
+
+  const agent_core::ToolResult result = tool->Execute(
+      json{{"code", "while (true) {}"}, {"description", "times out"}, {"timeout_ms", 1000}});
+  EXPECT_TRUE(result.is_error);
   EXPECT_EQ(result.error_code, "wall_clock_exceeded");
+  EXPECT_NE(result.text.find("<ptc_error code=\"wall_clock_exceeded\">PTC stopped: "
+                             "wall_clock_exceeded. This program had 1000 ms. A program stops "
+                             "after 120 seconds by default."),
+            std::string::npos);
+  EXPECT_NE(result.text.find("pass timeout_ms to run_code itself"), std::string::npos);
+  EXPECT_EQ(result.text.rfind("</ptc_error>"), result.text.size() - std::string("</ptc_error>").size());
+}
+
+TEST_F(ToolsTest, RunCodeOversizedReturnKeepsHeadWithUpstreamNotice) {
+  const std::string value(70000, 'a');
+  Write("ptc-large-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"\\\"" + value + "\\\"\"}'\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-large-worker.sh").string());
+  auto tool = MakeRunCodeTool(root_, {"read"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "return 'big';"}, {"description", "large return"}});
+  EXPECT_FALSE(result.is_error);
+  EXPECT_LE(result.text.size(), 64u * 1024u);
+  EXPECT_NE(result.text.find("[run_code result truncated: showing "), std::string::npos);
+  const std::string tail = "bytes. Return a smaller value or aggregate inside the code.]";
+  ASSERT_GE(result.text.size(), tail.size());
+  EXPECT_EQ(result.text.compare(result.text.size() - tail.size(), tail.size(), tail), 0);
+}
+
+// Runs the real worker under a Node.js >=16 binary. Set MCODE_PTC_E2E_NODE to that binary
+// (dependencies installed with `npm ci`) to enable it; otherwise it is skipped.
+TEST_F(ToolsTest, RunCodeEndToEndWithQuickJsWorker) {
+  const char* node_path = std::getenv("MCODE_PTC_E2E_NODE");
+  if (node_path == nullptr || *node_path == '\0') GTEST_SKIP() << "MCODE_PTC_E2E_NODE not set";
+  ScopedEnv node("MINIMAX_NODE");
+  node.Set(node_path);
+  auto tool = MakeRunCodeTool(root_, {"read", "ask_user"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  std::vector<std::string> seen;
+  nested->SetNestedToolExecutor([&](const std::string& name, const json& args) {
+    seen.push_back(name + ":" + args.value("path", std::string()));
+    return json{{"status", "complete"}, {"isError", false},
+                {"output", args.value("path", std::string()) == "a.txt" ? "x\ny\nz" : "p\nq"},
+                {"data", json::object()}, {"truncation", {{"truncated", "unknown"}}}};
+  });
+
+  const agent_core::ToolResult result = tool->Execute(json{
+      {"code",
+       "const [a, b] = await Promise.all([tools.read({ path: 'a.txt' }), tools.read({ path: 'b.txt' })]);"
+       "let direct; try { tools.ask_user({}); } catch (e) { direct = e.message; }"
+       "return { a: a.output.split('\\n').length, b: b.output.split('\\n').length, direct };"},
+      {"description", "two reads and a direct-only probe"}});
+  EXPECT_FALSE(result.is_error) << result.text;
+  EXPECT_EQ(seen.size(), 2u);
+  EXPECT_NE(result.text.find("\"a\":3"), std::string::npos) << result.text;
+  EXPECT_NE(result.text.find("\"b\":2"), std::string::npos) << result.text;
+  EXPECT_NE(result.text.find("ask_user 只能直接调用"), std::string::npos) << result.text;
 }
 
 TEST_F(ToolsTest, RunCodeCapsWorkerWallClockToTurnDeadline) {

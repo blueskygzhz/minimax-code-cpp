@@ -293,10 +293,16 @@ Known reduced behavior:
   host supplies no usage history, and does not provide a skill-match reminder matcher.
 - Tool-output budgeting supports per-tool/sensitive options, but the local host uses its global
   64 KiB inline limit and 2 KiB fallback preview. The web-search budget is currently inert.
-- PTC is experimental: child calls are handled synchronously, so `Promise.all` does not provide
-  upstream's concurrent/sequential scheduler semantics. The worker also lacks batch-shared
-  deadlines, complete child-result projection and PTC retained facts/store/artifact delivery; a
-  synchronous child tool cannot be interrupted until its own execution returns.
+- PTC is experimental and runs the QuickJS worker (`scripts/ptc/worker.mjs`, Node.js 16+ with the
+  locked `quickjs-emscripten` 0.31.0). Aligned with upstream: the guest sandbox and bridge,
+  direct-only stubs, the tool-call limit refusal, the console and dropped-field notes, the
+  `<ptc_error>` failure lines with the wall-clock hint, and the 64 KiB outer limit with the
+  head-truncation notice. Not aligned: child calls run one at a time on the host, so `Promise.all`
+  does not provide upstream's concurrent/sequential scheduler; a synchronous child tool cannot be
+  interrupted until it returns; the Turn deadline caps the program but not a batch clock or
+  admission pauses; return values are head-truncated rather than structurally shortened and
+  never spilled to an artifact; the `store`/`load`, script import, saved scripts, retained facts
+  and media projection are absent.
 
 ## SDK
 

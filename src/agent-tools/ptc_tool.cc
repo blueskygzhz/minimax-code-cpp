@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <poll.h>
@@ -87,11 +88,99 @@ std::int64_t ResolveWallClock(const json& arguments) {
   return static_cast<std::int64_t>(requested);
 }
 
-std::string TruncateOuterResult(const std::string& text) {
+// Cuts at a UTF-8 boundary, so the kept prefix is always valid text.
+std::string TruncateUtf8(const std::string& text, std::size_t max_bytes) {
+  if (text.size() <= max_bytes) return text;
+  std::size_t cut = max_bytes;
+  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
+  return text.substr(0, cut);
+}
+
+// Upstream run-code wall-clock hint, shown in every wall_clock_exceeded result.
+const std::string kWallClockHint =
+    "A program stops after 120 seconds by default. For a longer program, pass timeout_ms to "
+    "run_code itself, next to code and description, e.g. { code, description, timeout_ms: "
+    "600000 } for 10 minutes (at most 3,600,000). tools.bash has its own timeout_ms for one "
+    "command. Or use run_in_background: true.";
+
+std::string WallClockMessage(std::int64_t wall_clock_ms) {
+  return "PTC stopped: wall_clock_exceeded. This program had " + std::to_string(wall_clock_ms) +
+         " ms. " + kWallClockHint;
+}
+
+std::string JoinPresent(const std::vector<std::string>& parts) {
+  std::string joined;
+  for (const std::string& part : parts) {
+    if (part.empty()) continue;
+    if (!joined.empty()) joined += '\n';
+    joined += part;
+  }
+  return joined;
+}
+
+// Upstream ptcReturnTruncationNotice with no artifact: the host keeps the value's head.
+std::string ReturnTruncationNotice(std::size_t shown_bytes, std::size_t total_bytes) {
+  return "[run_code result truncated: showing " + std::to_string(shown_bytes) + " of " +
+         std::to_string(total_bytes) +
+         " bytes. Return a smaller value or aggregate inside the code.]";
+}
+
+// Upstream incompleteOuterText: the mandatory notes stay, the program return is not delivered.
+std::string IncompleteOuterText(const std::string& notes) {
+  const std::string marker =
+      "\n<ptc_error code=\"PTC_DELIVERY_INCOMPLETE\">PTC output exceeded the outer result limit. "
+      "Mandatory feedback or the program return was not delivered in full.</ptc_error>";
+  return TruncateUtf8(notes, kMaxOuterResultBytes - marker.size()) + marker;
+}
+
+// Upstream buildOuterText: notes, console and the primary body share the 64 KiB outer limit.
+std::string FitOuterText(const std::string& notes, const std::string& console,
+                         const std::string& body, bool truncatable) {
+  const std::string leading = JoinPresent({notes, console});
+  const std::string text = JoinPresent({leading, body});
   if (text.size() <= kMaxOuterResultBytes) return text;
-  constexpr char note[] = "\n[PTC result truncated at 64 KiB]";
-  const std::size_t keep = kMaxOuterResultBytes - (sizeof(note) - 1);
-  return text.substr(0, keep) + note;
+  if (!truncatable) return IncompleteOuterText(notes);
+  const std::string before = leading.empty() ? "" : leading + "\n";
+  const std::size_t total = body.size();
+  const std::size_t reserved = before.size() + 1 + ReturnTruncationNotice(total, total).size();
+  if (reserved > kMaxOuterResultBytes) return IncompleteOuterText(notes);
+  const std::string shown = TruncateUtf8(body, kMaxOuterResultBytes - reserved);
+  return before + shown + "\n" + ReturnTruncationNotice(shown.size(), total);
+}
+
+// Upstream run-code-tool.ts: at most 200 code points per path; C0 controls are JSON-escaped.
+std::string SafeDroppedPath(const std::string& path) {
+  constexpr std::size_t kMaxChars = 200;
+  std::string safe;
+  std::size_t chars = 0;
+  for (std::size_t i = 0; i < path.size() && chars < kMaxChars;) {
+    const unsigned char lead = static_cast<unsigned char>(path[i]);
+    std::size_t length = 1;
+    if (lead >= 0xF0) length = 4;
+    else if (lead >= 0xE0) length = 3;
+    else if (lead >= 0xC0) length = 2;
+    const std::string codepoint = path.substr(i, length);
+    i += length;
+    ++chars;
+    if (codepoint.size() == 1 && lead < 0x20) {
+      switch (lead) {
+        case '\b': safe += "\\b"; break;
+        case '\f': safe += "\\f"; break;
+        case '\n': safe += "\\n"; break;
+        case '\r': safe += "\\r"; break;
+        case '\t': safe += "\\t"; break;
+        default: {
+          char escaped[8];
+          std::snprintf(escaped, sizeof(escaped), "\\u%04x", lead);
+          safe += escaped;
+          break;
+        }
+      }
+    } else {
+      safe += codepoint;
+    }
+  }
+  return safe;
 }
 
 std::string DroppedUndefinedNote(const json& final_message) {
@@ -117,32 +206,7 @@ std::string DroppedUndefinedNote(const json& final_message) {
   std::vector<std::string> safe_paths;
   for (const json& value : *paths) {
     if (!value.is_string()) continue;
-    const std::string path = value.get<std::string>();
-    std::string safe;
-    for (std::size_t i = 0; i < path.size();) {
-      std::string piece;
-      const unsigned char c = static_cast<unsigned char>(path[i]);
-      if (i + 3 <= path.size() && path.compare(i, 3, "\xe2\x80\xa8") == 0) {
-        piece = "\\u2028";
-        i += 3;
-      } else if (i + 3 <= path.size() && path.compare(i, 3, "\xe2\x80\xa9") == 0) {
-        piece = "\\u2029";
-        i += 3;
-      } else {
-        ++i;
-        switch (c) {
-          case '\n': piece = "\\n"; break;
-          case '\r': piece = "\\r"; break;
-          case '\t': piece = "\\t"; break;
-          default:
-            piece = (c < 0x20 || c == 0x7f) ? " " : std::string(1, static_cast<char>(c));
-            break;
-        }
-      }
-      if (safe.size() + piece.size() > 200) break;
-      safe += piece;
-    }
-    safe_paths.push_back(std::move(safe));
+    safe_paths.push_back(SafeDroppedPath(value.get<std::string>()));
     if (safe_paths.size() == 5) break;
   }
   if (safe_paths.empty()) return {};
@@ -167,9 +231,16 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
         turn_deadline_ms_(turn_deadline_ms) {
     std::vector<std::string> filtered_child_names;
     for (const std::string& name : child_tool_names_) {
-      if (!IsDirectOnlyTool(name) &&
-          std::find(filtered_child_names.begin(), filtered_child_names.end(), name) ==
-              filtered_child_names.end()) {
+      if (IsDirectOnlyTool(name)) {
+        // Upstream directOnlyTools: the name exists in this Turn but only as a top-level call.
+        if (std::find(direct_only_names_.begin(), direct_only_names_.end(), name) ==
+            direct_only_names_.end()) {
+          direct_only_names_.push_back(name);
+        }
+        continue;
+      }
+      if (std::find(filtered_child_names.begin(), filtered_child_names.end(), name) ==
+          filtered_child_names.end()) {
         filtered_child_names.push_back(name);
       }
     }
@@ -245,7 +316,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
       const std::int64_t epoch_deadline_ms = **turn_deadline_ms_;
       const std::int64_t now_epoch_ms = NowEpochMillis();
       if (epoch_deadline_ms <= now_epoch_ms) {
-        return Failure("wall_clock_exceeded", "The Turn deadline has expired.");
+        return Failure("PTC_BATCH_EXPIRED", "PTC batch deadline has expired.");
       }
       const std::int64_t remaining_ms = epoch_deadline_ms - now_epoch_ms;
       wall_clock_ms = std::min(wall_clock_ms, remaining_ms);
@@ -285,6 +356,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
     const json start{{"type", "start"},
                      {"code", code},
                      {"toolNames", child_tool_names_},
+                     {"directOnlyToolNames", direct_only_names_},
                      {"limits", {{"maxHeapBytes", 64 * 1024 * 1024},
                                   {"maxComputeMs", 1000},
                                   {"maxWallClockMs", wall_clock_ms},
@@ -323,7 +395,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
         kill(-pid, SIGKILL);
         final_message = {{"type", "failed"},
                          {"error", {{"code", "wall_clock_exceeded"},
-                                     {"message", "PTC exceeded its wall-clock limit."}}}};
+                                     {"message", "PTC stopped: wall_clock_exceeded."}}}};
         has_final_message = true;
         break;
       }
@@ -395,7 +467,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
             kill(-pid, SIGKILL);
             final_message = {{"type", "failed"},
                              {"error", {{"code", "wall_clock_exceeded"},
-                                         {"message", "PTC exceeded its wall-clock limit."}}}};
+                                         {"message", "PTC stopped: wall_clock_exceeded."}}}};
             has_final_message = true;
             break;
           }
@@ -449,7 +521,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
             kill(-pid, SIGKILL);
             final_message = {{"type", "failed"},
                              {"error", {{"code", "wall_clock_exceeded"},
-                                         {"message", "PTC exceeded its wall-clock limit."}}}};
+                                         {"message", "PTC stopped: wall_clock_exceeded."}}}};
             has_final_message = true;
             break;
           }
@@ -498,24 +570,25 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
           : "";
       console_block = "<ptc_console>\n" + console_text + truncation_note + "</ptc_console>";
     }
-    std::string before_body = DroppedUndefinedNote(final_message);
-    if (!console_block.empty()) {
-      if (!before_body.empty()) before_body += "\n";
-      before_body += console_block;
-    }
-    if (!before_body.empty()) before_body += "\n";
+    // Upstream primaryResult: a completed program returns its JSON (truncatable); anything
+    // else is one <ptc_error> line that must stay whole.
     if (final_message.value("type", std::string()) == "completed") {
-      const std::string value_json = final_message.value("valueJson", std::string());
-      const std::string body = value_json.empty() ? "No return value." : value_json;
-      return {definition_.name, TruncateOuterResult(before_body + body), false, false, {}};
+      const bool has_value = final_message.contains("valueJson");
+      const std::string body =
+          has_value ? final_message.value("valueJson", std::string()) : "No return value.";
+      return {definition_.name,
+              FitOuterText(DroppedUndefinedNote(final_message), console_block, body, has_value),
+              false, false, {}};
     }
     const json error = final_message.value("error", json::object());
     const std::string failure_code = error.value("code", "worker_error");
-    const std::string message = error.value("message", "PTC execution failed.");
-    return {definition_.name,
-            TruncateOuterResult(before_body + "<ptc_error code=\"" + failure_code + "\">" +
-                                message + "</ptc_error>"),
-            true, false, failure_code};
+    const std::string message = failure_code == "wall_clock_exceeded"
+                                    ? WallClockMessage(wall_clock_ms)
+                                    : error.value("message", "PTC execution failed.");
+    const std::string body =
+        "<ptc_error code=\"" + failure_code + "\">" + message + "</ptc_error>";
+    return {definition_.name, FitOuterText("", console_block, body, false), true, false,
+            failure_code};
   }
 
  private:
@@ -543,12 +616,15 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
     }
   }
 
+  // Upstream failedRunCode: an early refusal is the same single <ptc_error> line.
   agent_core::ToolResult Failure(const std::string& code, const std::string& text) const {
-    return {definition_.name, text, true, false, code};
+    return {definition_.name, "<ptc_error code=\"" + code + "\">" + text + "</ptc_error>", true,
+            false, code};
   }
 
   std::filesystem::path workspace_;
   std::vector<std::string> child_tool_names_;
+  std::vector<std::string> direct_only_names_;
   const std::atomic<bool>* cancel_ = nullptr;
   const std::optional<std::int64_t>* turn_deadline_ms_ = nullptr;
   agent_core::NestedToolExecutor nested_executor_;

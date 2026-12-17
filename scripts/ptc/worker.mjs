@@ -261,6 +261,7 @@ const __ptcFormat = (value) => {
 };
 const __ptcLog = (...args) => __ptcConsoleSink(args.map(__ptcFormat).join(' '));
 ${message.toolNames.map((name) => `Object.defineProperty(__ptcTools, ${JSON.stringify(name)}, { enumerable: true, value: (args = {}) => __ptcCall(${JSON.stringify(name)}, __ptcEncodeArgs(args)) });`).join('\n')}
+${(message.directOnlyToolNames ?? []).map((name) => `Object.defineProperty(__ptcTools, ${JSON.stringify(name)}, { enumerable: false, value: () => { throw new TypeError(${JSON.stringify(directOnlyToolMessage(name))}); } });`).join('\n')}
 Object.freeze(__ptcTools);
 globalThis.tools = __ptcTools;
 globalThis.console = Object.freeze({ log: __ptcLog, info: __ptcLog, warn: __ptcLog, error: __ptcLog, debug: __ptcLog });
@@ -285,7 +286,7 @@ delete globalThis.setInterval;
     if ('error' in settled) {
       const error = describeGuestError(settled.error);
       settled.error.dispose();
-      parentPort.postMessage({ type: 'failed', error: { code: failureCode(), message: error } });
+      parentPort.postMessage({ type: 'failed', error: { code: failureCode(), message: failureMessage(error) } });
       return;
     }
     const jsonHandle = activeContext.getProp(settled.value, 'json');
@@ -318,7 +319,7 @@ delete globalThis.setInterval;
       type: 'failed',
       error: {
         code: failureCode(),
-        message: scrubError(error instanceof Error ? error.message : String(error)),
+        message: failureMessage(scrubError(error instanceof Error ? error.message : String(error))),
       },
     });
   } finally {
@@ -377,7 +378,7 @@ function stopProgram(reason) {
   activeStopped = true;
   activeStopReason = reason === 'wall_clock_exceeded' ? reason : 'cancelled';
   const message = activeStopReason === 'wall_clock_exceeded'
-    ? 'PTC exceeded its wall-clock limit.'
+    ? 'PTC stopped: wall_clock_exceeded.'
     : 'PTC execution was cancelled.';
   parentPort.postMessage({ type: 'failed', error: { code: activeStopReason, message } });
 }
@@ -387,6 +388,18 @@ function failureCode() {
   if (Date.now() >= activeDeadline) return 'wall_clock_exceeded';
   if (currentComputeMs() >= activeMaxComputeMs) return 'compute_budget_exceeded';
   return 'guest_error';
+}
+
+// Upstream guestFailure: a compute-budget stop has its own fixed message.
+function failureMessage(text) {
+  return failureCode() === 'compute_budget_exceeded'
+    ? 'PTC exceeded its JavaScript compute budget.'
+    : text;
+}
+
+// Upstream run-code-tool.ts: a direct-only tool is a stub that names the reason.
+function directOnlyToolMessage(name) {
+  return `${name} 只能直接调用，不能在 run_code 里调用。Call ${name} as a top-level tool call outside run_code.`;
 }
 
 function evaluate(context, source, fileName) {
