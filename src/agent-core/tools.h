@@ -5,6 +5,7 @@
 // implementation. Hosts own the registry; the turn runner only executes calls
 // through the injected authorizer and registry.
 
+#include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
@@ -35,8 +36,17 @@ struct ToolResult {
   // Set by a lifecycle tool (EnterPlanMode / ExitPlanMode / wrap_up): the Turn
   // ends as soon as this result is recorded.
   bool terminate = false;
-  // Optional source-owned structured failure code for observers. Not inferred from text.
+  // Optional source-owned structured code for observers. Not inferred from text. A failure code
+  // is set on failed results; bash also sets EXIT_<n> on a completed command, so the exit status
+  // is available to the PTC child projection.
   std::string error_code;
+  // Set by a tool whose text is a tail of its output (the tool's own cut, not a guess from text).
+  bool output_truncated = false;
+  // Optional structured details for the host. run_code puts its PTC envelope here
+  // ({"ptc": {"version", "child_calls", "retained_facts"}}). Null when absent.
+  nlohmann::json details;
+  // Optional media of the result: [{"mime": string, "data_base64": string}]. Null when absent.
+  nlohmann::json media;
 };
 
 class Tool {
@@ -67,6 +77,8 @@ struct NestedCall {
   NestedCall() = default;
   NestedCall(nlohmann::json value) : settled(std::move(value)) {}  // NOLINT: settled results
   std::optional<nlohmann::json> settled;
+  // The id the child runs under: the turn runner's toolCallId, which a failure also reports.
+  std::string tool_call_id;
   ToolExecutionMode mode = ToolExecutionMode::kParallel;
   std::function<ToolResult()> execute;
   std::function<nlohmann::json(const ToolResult&)> complete;
@@ -78,6 +90,20 @@ class NestedTool {
  public:
   virtual ~NestedTool() = default;
   virtual void SetNestedToolExecutor(NestedToolExecutor executor) = 0;
+  // The assistant reply the following nested calls belong to. The run_code calls of one reply
+  // share one program clock (upstream keys the batch by AssistantMessage). 0 means no reply.
+  virtual void SetNestedToolReply(std::uint64_t reply_key) { (void)reply_key; }
+  // Brackets the admission of one nested call: the permission gate, approvals and BeforeToolCall
+  // hooks. The program clock stands still while it is open (upstream pauseClockDuringAdmission).
+  // Each Begin is paired with one End, in order.
+  virtual void BeginNestedAdmission() {}
+  virtual void EndNestedAdmission() {}
+  // A nested call that is admitted and about to run. A foreground bash with an explicit timeout_ms
+  // longer than the program has left extends the program clock (upstream extendForChildTimeout).
+  virtual void ExtendNestedDeadline(const std::string& name, const nlohmann::json& arguments) {
+    (void)name;
+    (void)arguments;
+  }
 };
 
 class ToolRegistry {

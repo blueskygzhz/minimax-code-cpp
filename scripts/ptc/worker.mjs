@@ -1,4 +1,5 @@
 import { createInterface } from 'node:readline';
+import { dirname, extname, isAbsolute, resolve, sep } from 'node:path';
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
 
@@ -11,7 +12,20 @@ if (!Number.isInteger(nodeMajor) || nodeMajor < 16) {
 if (isMainThread) {
   const worker = new Worker(new URL(import.meta.url), { workerData: { ptcGuest: true } });
   let finished = false;
+  // Loads the Worker is parked on, by request id, until the host answers them.
+  const pendingLoads = new Map();
   worker.on('message', (message) => {
+    if (message.type === 'store_load') {
+      pendingLoads.set(message.requestId, message.buffer);
+      process.stdout.write(`${JSON.stringify({ type: 'store_load', requestId: message.requestId, key: message.key })}\n`);
+      return;
+    }
+    // A module the program imports: the host checks the real path and reads the file (requestFromHost).
+    if (message.type === 'script_load') {
+      pendingLoads.set(message.requestId, message.buffer);
+      process.stdout.write(`${JSON.stringify({ type: 'script_load', requestId: message.requestId, path: message.path })}\n`);
+      return;
+    }
     process.stdout.write(`${JSON.stringify(message)}\n`);
     if (message.type === 'completed' || message.type === 'failed') {
       finished = true;
@@ -39,12 +53,24 @@ if (isMainThread) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   input.on('line', (line) => {
     try {
-      worker.postMessage(JSON.parse(line));
+      const message = JSON.parse(line);
+      // The answer goes into the memory the parked Worker waits on; the Worker cannot receive it.
+      if (message.type === 'store_answer') {
+        answerStoreLoad(pendingLoads, message);
+        return;
+      }
+      if (message.type === 'script_answer') {
+        answerScriptRequest(pendingLoads, message);
+        return;
+      }
+      if (message.type === 'stop') releaseStoreLoads(pendingLoads, STORE_LOAD_STOPPED);
+      worker.postMessage(message);
     } catch (error) {
       process.stderr.write(`Invalid PTC host message: ${error.message}\n`);
     }
   });
   input.on('close', () => {
+    releaseStoreLoads(pendingLoads, STORE_LOAD_STOPPED);
     if (!finished) worker.postMessage({ type: 'stop' });
   });
 } else if (workerData?.ptcGuest && parentPort) {
@@ -56,6 +82,10 @@ if (isMainThread) {
     }
     if (message.type === 'tool_result') {
       settleToolResult(message);
+      return;
+    }
+    if (message.type === 'wall_clock') {
+      setWallClock(message);
       return;
     }
     if (message.type === 'stop') stopProgram(message.reason || 'cancelled');
@@ -77,11 +107,46 @@ const pendingCalls = new Map();
 let wallTimer;
 let consoleBytes = 0;
 let consoleStopped = false;
+// The Session's store as this program sees it; undefined when the program has no store.
+let activeStore;
+// The directories `import()` may read (canonical, from the host) and where a relative specifier
+// from run_code starts; the last specifier the program wrote, named when a retried import is refused.
+let activeScriptRoots = [];
+let activeScriptWorkspace = resolve('.');
+let activeLastRequested = '';
+let activeRefusal;
+let scriptRequestSeq = 0;
+
+// Shared memory of one blocked `load` (upstream PTC_STORE_LOAD): two Int32 control words, the
+// state and the bytes written, then the value's UTF-8 bytes from byte 8.
+const STORE_LOAD_PENDING = 0;
+const STORE_LOAD_READY = 1;
+const STORE_LOAD_STOPPED = 2;
+const STORE_LOAD_HEADER_BYTES = 8;
+const STORE_LOAD_MISSING = -1;
+const STORE_LOAD_CHANGED = -2;
+
+// Shared memory of one host request for a module (upstream loadPtcScript): three Int32 control words,
+// the state (as a store load), the bytes written and whether the answer is the module (1) or a
+// refusal (0); then the UTF-8 answer from byte 12. A module's size is bounded by the host, so the
+// buffer is allocated once for the largest answer.
+const SCRIPT_ANSWER_HEADER_BYTES = 12;
+const SCRIPT_MAX_BYTES = 256 * 1024;
+const SCRIPT_REFUSAL_BYTES = 4 * 1024;
 
 async function runProgram(message) {
   activeStopped = false;
   activeStopReason = undefined;
   activeComputeMs = 0;
+  activeScriptRoots = Array.isArray(message.scriptRoots)
+    ? message.scriptRoots.filter((root) => typeof root === 'string' && isAbsolute(root))
+    : [];
+  activeScriptWorkspace = typeof message.scriptWorkspace === 'string' && isAbsolute(message.scriptWorkspace)
+    ? message.scriptWorkspace
+    : resolve('.');
+  activeLastRequested = '';
+  activeRefusal = undefined;
+  activeStore = message.storeIndex === undefined ? undefined : createStoreState(message);
   activeDeadline = Date.now() + boundedNumber(message.limits?.maxWallClockMs, 120_000, 3_600_000);
   activeMaxComputeMs = boundedNumber(message.limits?.maxComputeMs, 1_000, 60_000);
   activeMaxToolCalls = boundedNumber(message.limits?.maxToolCalls, 100, 10_000);
@@ -96,6 +161,7 @@ async function runProgram(message) {
     const quickJs = await getQuickJS();
     activeRuntime = quickJs.newRuntime();
     activeContext = activeRuntime.newContext();
+    activeRuntime.setModuleLoader(loadScriptModule, normalizeScriptModule);
     activeRuntime.setMemoryLimit(boundedNumber(message.limits?.maxHeapBytes, 64 * 1024 * 1024, 64 * 1024 * 1024));
     activeRuntime.setInterruptHandler(() =>
       activeStopped || Date.now() >= activeDeadline || currentComputeMs() >= activeMaxComputeMs,
@@ -151,6 +217,7 @@ async function runProgram(message) {
     });
     activeContext.setProp(activeContext.global, '__ptcConsole', consoleCallback);
     consoleCallback.dispose();
+    if (activeStore) bindStore(activeContext, activeStore);
 
     const setup = `
 const __ptcJsonStringify = JSON.stringify;
@@ -273,6 +340,7 @@ delete globalThis.require;
 delete globalThis.fetch;
 delete globalThis.setTimeout;
 delete globalThis.setInterval;
+${activeStore ? storeSetup(activeStore.limits) : ''}
 `;
     const setupHandle = evaluate(activeContext, setup, 'ptc_runtime.js');
     setupHandle.dispose();
@@ -324,6 +392,7 @@ delete globalThis.setInterval;
     });
   } finally {
     clearTimeout(wallTimer);
+    activeStore = undefined;
     for (const deferred of pendingCalls.values()) {
       try { if (deferred.alive) deferred.dispose(); } catch {}
     }
@@ -334,6 +403,309 @@ delete globalThis.setInterval;
     activeRuntime = undefined;
     activeProgram = undefined;
   }
+}
+
+// The Session's keys and sizes, plus what this program already wrote. Sizes track the store as it
+// will be once the program's writes commit, so a `store` refused here is refused the same way on
+// the host.
+function createStoreState(message) {
+  const limits = {
+    maxKeyLength: 256,
+    maxValueBytes: 1024 * 1024,
+    maxKeys: 200,
+    maxTotalBytes: 16 * 1024 * 1024,
+    ...(message.storeLimits ?? {}),
+  };
+  const sizes = new Map();
+  let totalBytes = 0;
+  for (const entry of message.storeIndex) {
+    sizes.set(entry.key, entry.bytes);
+    totalBytes += entry.bytes;
+  }
+  return { limits, sizes, totalBytes, staged: new Map(), loads: 0, rejected: 0, requestSeq: 0 };
+}
+
+// The host side of `store` and `load`: each callback is one guest call into this program's state.
+// A callback that throws becomes a catchable guest error, the same as a refused tool call.
+function bindStore(context, state) {
+  const setGlobal = (name, fn) => {
+    context.setProp(context.global, name, fn);
+    fn.dispose();
+  };
+  setGlobal('__ptcCountLoad', context.newFunction('__ptcCountLoad', () => {
+    state.loads += 1;
+    reportStoreCounts(state);
+  }));
+  setGlobal('__ptcCountRejected', context.newFunction('__ptcCountRejected', () => {
+    state.rejected += 1;
+    reportStoreCounts(state);
+  }));
+  setGlobal('__ptcStoreWrite', context.newFunction('__ptcStoreWrite', (keyHandle, valueHandle, descHandle) => {
+    if (context.typeof(keyHandle) !== 'string' || context.typeof(valueHandle) !== 'string') {
+      throw new Error('PTC store key and value must be strings.');
+    }
+    const desc = context.typeof(descHandle) === 'string' ? context.getString(descHandle) : undefined;
+    storeWrite(state, context.getString(keyHandle), context.getString(valueHandle), desc);
+  }));
+  setGlobal('__ptcLoadValue', context.newFunction('__ptcLoadValue', (keyHandle) => {
+    if (context.typeof(keyHandle) !== 'string') throw new Error('PTC load key must be a string.');
+    const json = loadValue(state, context.getString(keyHandle));
+    return json === undefined ? context.undefined : context.newString(json);
+  }));
+}
+
+// Upstream storeCounts: absolute numbers, sent as the calls happen, so a stopped program still
+// reports what it did.
+function reportStoreCounts(state) {
+  parentPort.postMessage({ type: 'store_count', loads: state.loads, rejected: state.rejected });
+}
+
+// One `store` that passed the guest's own checks. Refusals are thrown here; the limit texts match
+// the host's, so a refused write reads the same wherever it is refused.
+function storeWrite(state, key, valueJson, desc) {
+  const { limits } = state;
+  const bytes = Buffer.byteLength(valueJson, 'utf8');
+  if (bytes > limits.maxValueBytes) {
+    throw new Error(`PTC stored value is ${bytes} bytes, over the ${limits.maxValueBytes}-byte limit; store a smaller value.`);
+  }
+  const previous = state.sizes.get(key);
+  if (previous === undefined && state.sizes.size >= limits.maxKeys) {
+    throw new Error(`PTC store holds at most ${limits.maxKeys} keys; overwrite a key that is already stored instead.`);
+  }
+  const totalBytes = state.totalBytes - (previous ?? 0) + bytes;
+  if (totalBytes > limits.maxTotalBytes) {
+    throw new Error(`PTC store would hold more than ${limits.maxTotalBytes} bytes; store a smaller value or overwrite a key that is already stored.`);
+  }
+  state.sizes.set(key, bytes);
+  state.totalBytes = totalBytes;
+  state.staged.set(key, valueJson);
+  parentPort.postMessage({
+    type: 'store_write',
+    key,
+    valueJson,
+    ...(desc === undefined ? {} : { desc }),
+  });
+}
+
+// Upstream loadValue: what this program wrote is read back first; a key the Session never stored
+// is undefined without a host call; any other key is fetched from the host.
+function loadValue(state, key) {
+  const staged = state.staged.get(key);
+  if (staged !== undefined) return staged;
+  const bytes = state.sizes.get(key);
+  if (bytes === undefined) return undefined;
+  const buffer = new SharedArrayBuffer(STORE_LOAD_HEADER_BYTES + bytes);
+  const control = new Int32Array(buffer, 0, 2);
+  state.requestSeq += 1;
+  const parkedAt = performance.now();
+  parentPort.postMessage({ type: 'store_load', requestId: `store-${state.requestSeq}`, key, buffer });
+  // The guest is blocked here until the host writes the answer. The wait wakes every 50 ms.
+  while (Atomics.load(control, 0) === STORE_LOAD_PENDING) {
+    Atomics.wait(control, 0, STORE_LOAD_PENDING, 50);
+  }
+  // The time spent waiting for the host is not guest compute.
+  if (activeComputeStartedAt !== undefined) activeComputeStartedAt += performance.now() - parkedAt;
+  if (Atomics.load(control, 0) === STORE_LOAD_STOPPED) {
+    throw new Error('PTC execution stopped while loading a stored value.');
+  }
+  const written = Atomics.load(control, 1);
+  if (written === STORE_LOAD_MISSING) return undefined;
+  if (written < 0) throw new Error('PTC stored value changed while loading; run the program again.');
+  return Buffer.from(buffer, STORE_LOAD_HEADER_BYTES, written).toString('utf8');
+}
+
+// The guest-visible `store` and `load` (upstream STORE_SETUP). Both are synchronous; `store` encodes
+// with the same rule as a return value, and a refusal is counted once, by the guest's own catch.
+function storeSetup(limits) {
+  const keyMessage = (fn) =>
+    `PTC ${fn} key must be a string of 1 to ${limits.maxKeyLength} characters.`;
+  return `
+const __ptcStoreSink = globalThis.__ptcStoreWrite;
+const __ptcLoadSink = globalThis.__ptcLoadValue;
+const __ptcCountLoadSink = globalThis.__ptcCountLoad;
+const __ptcCountRejectedSink = globalThis.__ptcCountRejected;
+const __ptcStoreKey = (key, fn) => {
+  if (typeof key !== "string" || key.length === 0 || key.length > ${limits.maxKeyLength}) {
+    throw new TypeError(fn === "load" ? ${JSON.stringify(keyMessage('load'))} : ${JSON.stringify(keyMessage('store'))});
+  }
+  return key;
+};
+globalThis.store = (key, value, desc) => {
+  try {
+    __ptcStoreKey(key, "store");
+    if (value === undefined) {
+      throw new TypeError("PTC store cannot delete a key: store(key, undefined) is not supported.");
+    }
+    if (desc !== undefined && typeof desc !== "string") {
+      throw new TypeError("PTC store desc must be a string.");
+    }
+    const encoded = __ptcToJsonData(value, "PTC stored value is");
+    if (encoded.value === __ptcSkipped) {
+      throw new TypeError("PTC stored value is not JSON-serializable at $: a function is not JSON data");
+    }
+    if (encoded.value === __ptcUndefined) {
+      throw new TypeError("PTC store cannot delete a key: this value encodes to undefined, e.g. its toJSON returned undefined.");
+    }
+    __ptcStoreSink(key, __ptcJsonStringify(encoded.value), desc);
+  } catch (error) {
+    __ptcCountRejectedSink();
+    throw error;
+  }
+};
+globalThis.load = (key) => {
+  __ptcCountLoadSink();
+  try {
+    __ptcStoreKey(key, "load");
+    const json = __ptcLoadSink(key);
+    return json === undefined ? undefined : __ptcJsonParse(json);
+  } catch (error) {
+    __ptcCountRejectedSink();
+    throw error;
+  }
+};
+delete globalThis.__ptcStoreWrite;
+delete globalThis.__ptcLoadValue;
+delete globalThis.__ptcCountLoad;
+delete globalThis.__ptcCountRejected;
+`;
+}
+
+// The host answered one blocked load: its value (or the missing marker) goes into the shared memory
+// the Worker waits on, and the wait is released.
+function answerStoreLoad(pending, message) {
+  const buffer = pending.get(message.requestId);
+  if (!buffer) return;
+  pending.delete(message.requestId);
+  const control = new Int32Array(buffer, 0, 2);
+  let written = STORE_LOAD_MISSING;
+  if (message.found === true && typeof message.valueJson === 'string') {
+    const encoded = Buffer.from(message.valueJson, 'utf8');
+    if (encoded.byteLength <= buffer.byteLength - STORE_LOAD_HEADER_BYTES) {
+      new Uint8Array(buffer, STORE_LOAD_HEADER_BYTES, encoded.byteLength).set(encoded);
+      written = encoded.byteLength;
+    } else {
+      written = STORE_LOAD_CHANGED;
+    }
+  }
+  Atomics.store(control, 1, written);
+  Atomics.store(control, 0, STORE_LOAD_READY);
+  Atomics.notify(control, 0);
+}
+
+// Releases every parked load with `state` (a stop), so no Worker thread waits on an answer that
+// will not come.
+function releaseStoreLoads(pending, state) {
+  for (const buffer of pending.values()) {
+    const control = new Int32Array(buffer, 0, 2);
+    Atomics.store(control, 0, state);
+    Atomics.notify(control, 0);
+  }
+  pending.clear();
+}
+
+// The host's answer to one module request: the source, or a refusal, goes into the memory the parked
+// Worker waits on.
+function answerScriptRequest(pending, message) {
+  const buffer = pending.get(message.requestId);
+  if (!buffer) return;
+  pending.delete(message.requestId);
+  const control = new Int32Array(buffer, 0, 3);
+  const capacity = buffer.byteLength - SCRIPT_ANSWER_HEADER_BYTES;
+  let ok = message.ok === true;
+  let encoded = Buffer.from(typeof message.text === 'string' ? message.text : '', 'utf8');
+  if (encoded.byteLength > capacity) {
+    ok = false;
+    encoded = Buffer.from('PTC script answer is larger than the module limit.', 'utf8');
+  }
+  new Uint8Array(buffer, SCRIPT_ANSWER_HEADER_BYTES, encoded.byteLength).set(encoded);
+  Atomics.store(control, 1, encoded.byteLength);
+  Atomics.store(control, 2, ok ? 1 : 0);
+  Atomics.store(control, 0, STORE_LOAD_READY);
+  Atomics.notify(control, 0);
+}
+
+// Module loading (upstream installPtcScriptModuleLoader). QuickJS asks the normalizer for the name of
+// each import, then the loader for its source. The normalizer resolves the specifier lexically and
+// refuses what the host would always refuse; the host then follows symlinks, checks the real path
+// against the allowed directories and reads the file. Both run inside the compute budget.
+const SCRIPT_EXTENSIONS = new Set(['.mjs', '.js']);
+
+function normalizeScriptModule(base, requested) {
+  try {
+    activeRefusal = undefined;
+    return measureCompute(() => normalizeScriptSpecifier(base, requested));
+  } catch (error) {
+    // QuickJS retries the load with an empty name, and its error would replace this one.
+    activeRefusal = error;
+    throw error;
+  }
+}
+
+function normalizeScriptSpecifier(base, requested) {
+  const specifier = String(requested).trim();
+  if (!specifier) throw scriptRefusal('run_code script specifier is empty.');
+  activeLastRequested = specifier;
+  if (/^(?:\\\\|\/\/)/.test(specifier)) {
+    throw scriptRefusal(`run_code scripts cannot import the UNC path ${specifier}; only local file paths are supported.`);
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(specifier)) {
+    throw scriptRefusal(`run_code scripts cannot import ${specifier}; only file paths are supported.`);
+  }
+  const pathLike = isAbsolute(specifier) || specifier.includes('/') || specifier.includes('\\') ||
+    SCRIPT_EXTENSIONS.has(extname(specifier).toLowerCase());
+  if (!pathLike) {
+    throw scriptRefusal(`run_code scripts cannot import the bare module name ${specifier}; use a file path.`);
+  }
+  // A module's own name is its absolute path; the program's is run_code.js, so it starts at the workspace.
+  const baseDirectory = isAbsolute(base) ? dirname(base) : activeScriptWorkspace;
+  const resolved = resolve(baseDirectory, specifier);
+  if (!activeScriptRoots.some((root) => isWithinDirectory(root, resolved))) {
+    throw scriptRefusal(`run_code script is outside the allowed directories: ${resolved}.`);
+  }
+  return resolved;
+}
+
+function loadScriptModule(moduleName) {
+  return measureCompute(() => {
+    // QuickJS asks again with an empty name after a refused import; that is the same attempt, so it
+    // gets the refusal the normalizer gave, or else one that names what the program wrote.
+    if (!moduleName.trim()) {
+      throw activeRefusal ?? scriptRefusal(`run_code script import was refused: ${activeLastRequested || 'an unnamed module'}.`);
+    }
+    return requestFromHost('script_load', { path: moduleName }, SCRIPT_MAX_BYTES + SCRIPT_REFUSAL_BYTES);
+  });
+}
+
+// Parks the Worker until the host answers, the same wait a store load uses. Unlike a store load the
+// wait is not subtracted from the compute clock: an import costs its host read too.
+function requestFromHost(type, fields, capacity) {
+  scriptRequestSeq += 1;
+  const requestId = `script-${scriptRequestSeq}`;
+  const buffer = new SharedArrayBuffer(SCRIPT_ANSWER_HEADER_BYTES + capacity);
+  const control = new Int32Array(buffer, 0, 3);
+  parentPort.postMessage({ type, requestId, buffer, ...fields });
+  while (Atomics.load(control, 0) === STORE_LOAD_PENDING) {
+    Atomics.wait(control, 0, STORE_LOAD_PENDING, 50);
+  }
+  if (Atomics.load(control, 0) === STORE_LOAD_STOPPED) {
+    throw new Error('PTC execution stopped while loading a script.');
+  }
+  const written = Atomics.load(control, 1);
+  const text = Buffer.from(buffer, SCRIPT_ANSWER_HEADER_BYTES, written).toString('utf8');
+  if (Atomics.load(control, 2) !== 1) throw new Error(text);
+  return text;
+}
+
+// Every refusal the worker raises names the allowed directories, as the host's refusals do.
+function scriptRefusal(reason) {
+  return new Error(activeScriptRoots.length > 0
+    ? `${reason} Allowed directories: ${activeScriptRoots.join(', ')}.`
+    : reason);
+}
+
+function isWithinDirectory(directory, candidate) {
+  const prefix = directory.endsWith(sep) ? directory : directory + sep;
+  return candidate === directory || candidate.startsWith(prefix);
 }
 
 function settleToolResult(message) {
@@ -371,6 +743,20 @@ function pumpJobs() {
     const result = activeRuntime.executePendingJobs();
     if ('error' in result && result.error) result.error.dispose();
   });
+}
+
+// The host moved the program clock (a bash child extended it, or an admission holds it still).
+// `paused` stops the clock until the next message; otherwise `remainingMs` is the time left.
+function setWallClock(message) {
+  if (!activeProgram || activeStopped) return;
+  clearTimeout(wallTimer);
+  if (message.paused === true) {
+    activeDeadline = Number.POSITIVE_INFINITY;
+    return;
+  }
+  const remainingMs = Number.isFinite(message.remainingMs) ? Math.max(0, message.remainingMs) : 0;
+  activeDeadline = Date.now() + remainingMs;
+  wallTimer = setTimeout(() => stopProgram('wall_clock_exceeded'), Math.max(1, remainingMs));
 }
 
 function stopProgram(reason) {

@@ -107,6 +107,9 @@ struct Config {
   // The checkpoint request shape; the reference default is shared_prefix.
   std::string compaction_request_shape = "shared_prefix";
   bool ptc_enabled = false;
+  // `ptcScripts`: the directories a PTC program may import .js and .mjs modules from (upstream
+  // PtcScriptRoots). Empty by default. A relative entry is relative to the config file's directory.
+  std::vector<std::string> ptc_scripts;
   // Tool Search deferral of MCP tools (upstream mcpToolSearch); see agent-tools/tool_search.h.
   struct McpToolSearch {
     bool enabled = true;
@@ -116,6 +119,9 @@ struct Config {
     int top_k_default = 5;
     int top_k_max = 20;
   } mcp_tool_search;
+  // `assignmentConcurrency`: how many assigned tasks may hold a slot (running) at once; the rest
+  // wait queued. A positive integer; 20 when unset. Values below 1 are a config error.
+  int assignment_concurrency = 20;
   protocol::PermissionMode permission = protocol::PermissionMode::kSmart;
   std::map<std::string, ProviderConfig> providers;
   std::vector<HookConfig> hooks;

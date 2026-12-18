@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <array>
 #include <functional>
+#include <future>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -871,6 +873,109 @@ TEST_F(ToolsTest, RunCodeHostBridgeAuthorizesOnlyCataloguedChildTools) {
   EXPECT_FALSE(allowed.is_error);
   EXPECT_EQ(allowed.text, dropped_note + console_prefix + "1");
   EXPECT_EQ(child_calls, 1);
+}
+
+// The host writes a 1 MiB child result to a worker that is still flooding its stdout. A blocking
+// write waits for a worker that waits for the host to read; the run is bounded to 10 s, so a
+// deadlock fails the test instead of hanging it.
+TEST_F(ToolsTest, RunCodeLargeChildResultIsDeliveredWhileTheWorkerFloodsStdout) {
+  Write("ptc-flood-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-1\",\"name\":\"read\",\"argsJson\":\"{}\"}'\n"
+        "i=0\n"
+        "while [ $i -lt 8 ]; do\n"
+        "  printf '{\"type\":\"console\",\"text\":\"'\n"
+        "  head -c 262144 /dev/zero | tr '\\0' x\n"
+        "  printf '\"}\\n'\n"
+        "  i=$((i+1))\n"
+        "done\n"
+        "IFS= read -r reply\n"
+        "printf '{\"type\":\"completed\",\"valueJson\":\"%s\"}\\n' \"${#reply}\"\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-flood-worker.sh").string());
+
+  const std::string big(1024 * 1024, 'y');
+  const json child{{"status", "complete"}, {"isError", false}, {"output", big}};
+  const std::size_t expected_reply_bytes =
+      json{{"type", "tool_result"}, {"requestId", "ptc-1"}, {"resultJson", child.dump()}}
+          .dump()
+          .size();
+
+  auto tool = std::shared_ptr<agent_core::Tool>(MakeRunCodeTool(root_, {"read"}));
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) {
+    agent_core::NestedCall call;
+    call.execute = [] {
+      return agent_core::ToolResult{"read", std::string(1024 * 1024, 'y'), false};
+    };
+    call.complete = [](const agent_core::ToolResult& output) {
+      return json{{"status", "complete"}, {"isError", false}, {"output", output.text}};
+    };
+    return call;
+  });
+
+  // Runs on its own thread so a deadlock can be reported; the thread owns the tool it runs.
+  auto promise = std::make_shared<std::promise<agent_core::ToolResult>>();
+  std::future<agent_core::ToolResult> finished = promise->get_future();
+  std::thread([tool, promise] {
+    try {
+      promise->set_value(tool->Execute(json{{"code", "await tools.read();"},
+                                            {"description", "large child result"}}));
+    } catch (...) {
+      promise->set_exception(std::current_exception());
+    }
+  }).detach();
+  ASSERT_EQ(finished.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+      << "run_code did not finish in 10 s: the host and the worker are waiting on each other";
+  const agent_core::ToolResult result = finished.get();
+
+  EXPECT_FALSE(result.is_error) << result.text;
+  EXPECT_NE(result.text.find("[console output truncated: showing the first 16384 bytes]"),
+            std::string::npos);
+  // The worker reports the length of the reply line it read: the whole 1 MiB arrived intact.
+  EXPECT_EQ(result.text.substr(result.text.rfind('\n') + 1),
+            std::to_string(expected_reply_bytes));
+}
+
+// The worker closes its stdin and stays alive, so the host's write to it fails with EPIPE. That is
+// a worker exit for the run; a SIGPIPE here would end the whole host process.
+TEST_F(ToolsTest, RunCodeWriteToAWorkerThatStoppedReadingFailsTheRunAsWorkerExit) {
+  Write("ptc-closed-stdin-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-1\",\"name\":\"read\",\"argsJson\":\"{}\"}'\n"
+        "exec 0<&-\n"
+        "sleep 5\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-closed-stdin-worker.sh").string());
+  auto tool = std::shared_ptr<agent_core::Tool>(MakeRunCodeTool(root_, {"read"}));
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) {
+    agent_core::NestedCall call;
+    call.execute = [] {
+      return agent_core::ToolResult{"read", std::string(1024 * 1024, 'y'), false};
+    };
+    call.complete = [](const agent_core::ToolResult& output) {
+      return json{{"status", "complete"}, {"isError", false}, {"output", output.text}};
+    };
+    return call;
+  });
+
+  const auto started = std::chrono::steady_clock::now();
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "await tools.read();"}, {"description", "stdin closed"}});
+  EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.error_code, "worker_exit");
+  EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(4));
 }
 
 class NamedTool : public agent_core::Tool {

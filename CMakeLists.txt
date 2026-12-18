@@ -96,6 +96,9 @@ add_library(mcode_core STATIC
   src/agent-tools/ptc_tool.cc
   src/agent-tools/ptc_return_value.cc
   src/agent-tools/ptc_scheduler.cc
+  src/agent-tools/ptc_batch_clock.cc
+  src/agent-tools/ptc_store.cc
+  src/agent-tools/ptc_script.cc
   src/agent-tools/tool_search.cc
   src/agent-tools/read_tool.cc
   src/agent-tools/search_tools.cc
@@ -153,6 +156,9 @@ add_library(mcode_core STATIC
   src/agent-modules/goal/store.cc
   src/agent-modules/bunny/workline_store.cc
   src/agent-modules/bunny/assignment_store.cc
+  src/agent-modules/bunny/assignment_queue.cc
+  src/agent-modules/bunny/assignment_tool.cc
+  src/agent-modules/bunny/assignment_report.cc
   src/acp/json_rpc.cc
   src/acp/client.cc
   src/acp/protocol.cc

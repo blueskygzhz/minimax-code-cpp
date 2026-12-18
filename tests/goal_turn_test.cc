@@ -188,7 +188,9 @@ TEST_F(GoalTurnTest, ToolsAreOfferedWhileTheSessionHasAGoalOrTheSwitchIsOn) {
   // A Session with a goal: the goal tools are declared.
   const std::string with_goal = CreateSession("with-goal");
   CreateGoal(with_goal, "ship the parser");
-  calls_->script = {Reply("working"), Call("c1", "update_goal", {{"status", "complete"}})};
+  // The last reply is the hidden final reply Turn that the accepted completion opens (与上游对齐).
+  calls_->script = {Reply("working"), Call("c1", "update_goal", {{"status", "complete"}}),
+                    Reply("final reply")};
   ASSERT_EQ(Run(service, Request("hello", with_goal)).status, protocol::ExecStatus::kSucceeded);
   ASSERT_FALSE(calls_->contexts.empty());
   for (const std::string& name : goal_tools) {
@@ -225,13 +227,17 @@ TEST_F(GoalTurnTest, ModelCreatesReadsAndCompletesTheGoalThroughTheTools) {
       Call("c1", "create_goal", {{"objective", "  ship the parser  "}, {"token_budget", 1000}}),
       Call("c2", "get_goal", json::object()),
       Call("c3", "update_goal", {{"status", "complete"}, {"reason", "tests pass"}}),
+      Reply("final reply"),
   };
 
   TurnRequest request = Request("build it");
   request.thread_goal = true;
   const RunOutcome outcome = Run(service, request);
   ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
-  ASSERT_EQ(calls_->contexts.size(), 3u);
+  // 与上游对齐: the accepted completion is followed by one hidden final reply Turn, so the model is
+  // called a fourth time (it was three before the final reply Turn existed).
+  ASSERT_EQ(calls_->contexts.size(), 4u);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[3], "write one final reply to the user"), 1);
 
   const std::string created = LastToolResult(calls_->contexts[1], "create_goal");
   EXPECT_NE(created.find("\"objective\":\"ship the parser\""), std::string::npos) << created;
@@ -247,14 +253,19 @@ TEST_F(GoalTurnTest, ModelCreatesReadsAndCompletesTheGoalThroughTheTools) {
   EXPECT_EQ(stored.status, goal::Status::kComplete);
   EXPECT_EQ(stored.objective, "ship the parser");
 
-  // The accepted completion ends the Turn, so the history keeps its result paired with the call.
+  // The completing Turn ends at its accepted proposal, so its result stays paired with the call;
+  // the hidden final reply Turn follows it, and its reply closes the history (与上游对齐).
   std::string error;
   const std::vector<agent_runtime::Message> ledger = store_->LoadLedger(outcome.session, error);
-  ASSERT_FALSE(ledger.empty());
-  const auto* last = std::get_if<agent_runtime::ToolResultMessage>(&ledger.back());
-  ASSERT_NE(last, nullptr);
-  EXPECT_EQ(last->tool_name, "update_goal");
-  EXPECT_FALSE(last->is_error);
+  ASSERT_GE(ledger.size(), 3u);
+  const auto* final_reply = std::get_if<AssistantMessage>(&ledger.back());
+  ASSERT_NE(final_reply, nullptr);
+  ASSERT_FALSE(final_reply->content.empty());
+  EXPECT_EQ(std::get<TextBlock>(final_reply->content.front()).text, "final reply");
+  const auto* completed = std::get_if<agent_runtime::ToolResultMessage>(&ledger[ledger.size() - 3]);
+  ASSERT_NE(completed, nullptr);
+  EXPECT_EQ(completed->tool_name, "update_goal");
+  EXPECT_FALSE(completed->is_error);
 }
 
 TEST_F(GoalTurnTest, EveryTurnSettlesItsTokensToTheGoal) {
@@ -265,24 +276,29 @@ TEST_F(GoalTurnTest, EveryTurnSettlesItsTokensToTheGoal) {
   calls_->script = {
       Reply("step one", 150),
       Call("c1", "update_goal", {{"status", "complete"}}, 70),
+      Reply("final reply", 30),
   };
 
   const RunOutcome outcome = Run(service, Request("go", session));
   ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
-  EXPECT_EQ(calls_->contexts.size(), 2u);
+  // 与上游对齐: the hidden final reply Turn after the completion is a model call too, and its tokens
+  // settle to the goal like any other Turn's (it was two calls and 220 tokens before).
+  EXPECT_EQ(calls_->contexts.size(), 3u);
   const goal::Goal stored = StoredGoal(session);
-  EXPECT_EQ(stored.tokens_used, 220);
+  EXPECT_EQ(stored.tokens_used, 250);
   EXPECT_EQ(stored.status, goal::Status::kComplete);
-  EXPECT_EQ(outcome.usage.total_tokens, 220);
+  EXPECT_EQ(outcome.usage.total_tokens, 250);
 }
 
-TEST_F(GoalTurnTest, BudgetLimitStopsTheRunAfterTheTurnThatReachesIt) {
+// 与上游对齐: the Turn that reaches the budget is followed by one hidden budget summary Turn, then
+// the Run stops. Before the summary Turn existed the Run was one model call.
+TEST_F(GoalTurnTest, BudgetLimitRunsOneSummaryTurnThenStops) {
   TurnService service(config_, *store_);
   UseScriptedModel(service);
   const std::string session = CreateSession("budget");
   CreateGoal(session, "ship the parser", 100);
-  // The second scripted reply must never be requested: the budget stops the Run.
-  calls_->script = {Reply("step one", 150), Reply("should not run", 0)};
+  // The summary Turn's reply is the second call; the third scripted reply must never be requested.
+  calls_->script = {Reply("step one", 150), Reply("summary", 40), Reply("should not run", 0)};
 
   std::vector<std::string> warnings;
   agent_core::TurnEvents events;
@@ -290,14 +306,25 @@ TEST_F(GoalTurnTest, BudgetLimitStopsTheRunAfterTheTurnThatReachesIt) {
   const RunOutcome outcome = Run(service, Request("go", session), events);
 
   ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
-  EXPECT_EQ(calls_->contexts.size(), 1u);
+  ASSERT_EQ(calls_->contexts.size(), 2u);
+  EXPECT_EQ(calls_->script.size(), 1u);
+  // The summary Turn's hidden message: upstream budget-limit text with the goal's values filled in.
+  const std::string summary_context_text = "The active thread goal has reached its token budget.";
+  EXPECT_EQ(CountUserMessages(calls_->contexts[0], summary_context_text), 0);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], summary_context_text), 1);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], "<objective>\nship the parser\n</objective>"),
+            1);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], "Tokens used: 150\n"), 1);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], "Token budget: 100\n"), 1);
   const goal::Goal stored = StoredGoal(session);
   EXPECT_EQ(stored.status, goal::Status::kBudgetLimited);
-  EXPECT_EQ(stored.tokens_used, 150);
+  EXPECT_EQ(stored.tokens_used, 190);
+  EXPECT_EQ(outcome.answer, "summary");
+  EXPECT_EQ(outcome.usage.total_tokens, 190);
   ASSERT_TRUE(outcome.goal.has_value());
   EXPECT_EQ(outcome.goal->stop, "budget_limited");
   EXPECT_EQ(outcome.goal->status, "budget_limited");
-  EXPECT_EQ(outcome.goal->turns, 1);
+  EXPECT_EQ(outcome.goal->turns, 2);
   ASSERT_EQ(warnings.size(), 1u);
   EXPECT_NE(warnings[0].find("budget_limited"), std::string::npos);
 }
@@ -310,6 +337,7 @@ TEST_F(GoalTurnTest, AnActiveGoalStartsAnotherTurnUntilTheModelCompletesIt) {
   calls_->script = {
       Reply("step one"),
       Call("c1", "update_goal", {{"status", "complete"}, {"reason", "all checks pass"}}),
+      Reply("final reply"),
   };
   int turn_ends = 0;
   agent_core::TurnEvents events;
@@ -318,19 +346,127 @@ TEST_F(GoalTurnTest, AnActiveGoalStartsAnotherTurnUntilTheModelCompletesIt) {
   const RunOutcome outcome = Run(service, Request("go", session), events);
 
   ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
-  ASSERT_EQ(calls_->contexts.size(), 2u);
-  EXPECT_EQ(turn_ends, 2);  // the second Turn's events are emitted like the first one's
+  // 与上游对齐: the completing Turn is followed by the hidden final reply Turn, and nothing after it
+  // (it was two calls before the final reply Turn existed).
+  ASSERT_EQ(calls_->contexts.size(), 3u);
+  EXPECT_EQ(turn_ends, 3);  // the later Turns' events are emitted like the first one's
   const std::string hint = "Continue working toward the active thread goal";
   EXPECT_EQ(CountUserMessages(calls_->contexts[0], hint), 0);
   EXPECT_EQ(CountUserMessages(calls_->contexts[1], hint), 1);
   EXPECT_EQ(CountUserMessages(calls_->contexts[1], "<objective>\nship the parser\n</objective>"),
             1);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], "write one final reply to the user"), 0);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[2], "write one final reply to the user"), 1);
   EXPECT_EQ(StoredGoal(session).status, goal::Status::kComplete);
+  ASSERT_TRUE(outcome.goal.has_value());
+  EXPECT_EQ(outcome.goal->turns, 3);
+  EXPECT_EQ(outcome.goal->stop, "complete");
+  // The final reply Turn's text is the Run's answer; the completing Turn had no text of its own.
+  EXPECT_EQ(outcome.answer, "final reply");
+}
+
+// 与上游对齐: an accepted completion ends the Run with one hidden final reply Turn, and the Turn
+// after it never runs. The final reply's own tokens settle to the goal.
+TEST_F(GoalTurnTest, CompleteRunsOneFinalReplyTurnThenStops) {
+  TurnService service(config_, *store_);
+  UseScriptedModel(service);
+  const std::string session = CreateSession("final-reply");
+  CreateGoal(session, "ship the parser");
+  // The completing Turn is the first call; the third scripted reply must never be requested.
+  calls_->script = {
+      Call("c1", "update_goal", {{"status", "complete"}, {"reason", "all checks pass"}}, 70),
+      Reply("final reply", 30),
+      Reply("should not run"),
+  };
+
+  const RunOutcome outcome = Run(service, Request("go", session));
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(calls_->contexts.size(), 2u);
+  EXPECT_EQ(calls_->script.size(), 1u);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[0], "write one final reply to the user"), 0);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], "The completion proposal was accepted."), 1);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1], "write one final reply to the user"), 1);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[1],
+                              "Continue working toward the active thread goal"),
+            0);
+  EXPECT_EQ(StoredGoal(session).status, goal::Status::kComplete);
+  EXPECT_EQ(StoredGoal(session).tokens_used, 100);
+  EXPECT_EQ(outcome.usage.total_tokens, 100);
+  EXPECT_EQ(outcome.answer, "final reply");
   ASSERT_TRUE(outcome.goal.has_value());
   EXPECT_EQ(outcome.goal->turns, 2);
   EXPECT_EQ(outcome.goal->stop, "complete");
-  // The completing Turn has no reply text of its own, so the Run's answer is the last reply text.
-  EXPECT_EQ(outcome.answer, "step one");
+}
+
+// 与上游对齐: the hidden final reply Turn is refused every tool call, as upstream refuses tool calls
+// after an accepted completion.
+TEST_F(GoalTurnTest, FinalReplyTurnRefusesToolCalls) {
+  TurnService service(config_, *store_);
+  UseScriptedModel(service);
+  const std::string session = CreateSession("final-refusal");
+  CreateGoal(session, "ship the parser");
+  calls_->script = {
+      Call("c1", "update_goal", {{"status", "complete"}}),
+      Call("c2", "get_goal", json::object()),
+      Reply("final reply"),
+  };
+
+  const RunOutcome outcome = Run(service, Request("go", session));
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(calls_->contexts.size(), 3u);
+  const std::string refused = LastToolResult(calls_->contexts[2], "get_goal");
+  EXPECT_NE(refused.find("GOAL_COMPLETION_PROPOSED"), std::string::npos) << refused;
+  EXPECT_EQ(outcome.answer, "final reply");
+  EXPECT_EQ(StoredGoal(session).status, goal::Status::kComplete);
+}
+
+// The budget summary Turn is refused every tool call too (upstream budget-limit.md: no tools in the
+// wrap-up turn).
+TEST_F(GoalTurnTest, BudgetSummaryTurnRefusesToolCalls) {
+  TurnService service(config_, *store_);
+  UseScriptedModel(service);
+  const std::string session = CreateSession("summary-refusal");
+  CreateGoal(session, "ship the parser", 100);
+  calls_->script = {
+      Reply("step one", 150),
+      Call("c1", "get_goal", json::object()),
+      Reply("summary"),
+  };
+
+  const RunOutcome outcome = Run(service, Request("go", session));
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(calls_->contexts.size(), 3u);
+  const std::string refused = LastToolResult(calls_->contexts[2], "get_goal");
+  EXPECT_NE(refused.find("GOAL_BUDGET_LIMITED"), std::string::npos) << refused;
+  EXPECT_EQ(outcome.answer, "summary");
+  EXPECT_EQ(StoredGoal(session).status, goal::Status::kBudgetLimited);
+}
+
+// The summary is sent for the Turn that reaches the budget only: a Run on a goal already at its
+// budget makes one call and no summary (upstream sends the budget prompt on the transition).
+TEST_F(GoalTurnTest, AGoalAlreadyAtItsBudgetGetsNoSecondSummary) {
+  TurnService service(config_, *store_);
+  UseScriptedModel(service);
+  const std::string session = CreateSession("already-limited");
+  CreateGoal(session, "ship the parser", 100);
+  goal::Store store(GoalFile());
+  goal::Goal limited;
+  std::string code;
+  std::string error;
+  ASSERT_TRUE(store.Apply(session, goal::Action::kAccount, 150, limited, code, error)) << error;
+  ASSERT_EQ(StoredGoal(session).status, goal::Status::kBudgetLimited);
+  calls_->script = {Reply("one", 0), Reply("should not run")};
+
+  const RunOutcome outcome = Run(service, Request("go", session));
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  EXPECT_EQ(calls_->contexts.size(), 1u);
+  EXPECT_EQ(CountUserMessages(calls_->contexts[0], "The active thread goal has reached"), 0);
+  ASSERT_TRUE(outcome.goal.has_value());
+  EXPECT_EQ(outcome.goal->stop, "budget_limited");
 }
 
 TEST_F(GoalTurnTest, BlockedAndPausedGoalsStopTheContinuation) {

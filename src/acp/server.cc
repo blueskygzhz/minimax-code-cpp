@@ -302,10 +302,25 @@ Server::Server(config::Config config, app::SessionStore& store, ServerOptions op
   const fs::path data_dir = store_.paths().root.parent_path();
   goals_ = std::make_unique<goal_mod::Store>(data_dir / "goals.json");
   StartDelegation();
+  assignment_store_ = std::make_unique<agent_modules::bunny::AssignmentStore>(
+      data_dir / "bunny" / "assignments", AssignmentSessionFactory());
+  assignments_ = std::make_unique<agent_modules::bunny::AssignmentQueue>(
+      *assignment_store_, config_.assignment_concurrency,
+      [this](const agent_modules::bunny::AssignmentRecord& started) {
+        StartAssignmentRun(started);
+      });
+  assignment_reports_ = std::make_unique<agent_modules::bunny::AssignmentReportService>(
+      *assignment_store_, data_dir / "bunny" / "assignment-reports.json",
+      [this](const std::string& assigner_session_id, const std::string& combined_text) {
+        return DeliverAssignmentReport(assigner_session_id, combined_text);
+      });
 }
+
+Server::~Server() { JoinAssignmentRuns(); }
 
 int Server::Serve(std::istream& in, std::ostream& out, const std::atomic<bool>* cancel) {
   connection_ = std::make_unique<Connection>(in, out);
+  EnableAssignmentRuns();
   {
     std::lock_guard<std::mutex> lock(worker_mutex_);
     stopping_ = false;
@@ -368,6 +383,7 @@ int Server::Serve(std::istream& in, std::ostream& out, const std::atomic<bool>* 
   // The worker is done, so no further prompt threads can be started.
   for (std::thread& prompt : prompt_threads_) prompt.join();
   prompt_threads_.clear();
+  JoinAssignmentRuns();
   return 0;
 }
 
@@ -415,6 +431,8 @@ nlohmann::json Server::HandleRequest(const std::string& method, const nlohmann::
   if (method == "mcode/session/delegation/stop") return DelegationStop(params);
   if (method == "mcode/session/delegation/message") return DelegationMessage(params);
   if (method == "mcode/session/delegation/transcript") return DelegationTranscript(params);
+  if (method == "mcode/assignment/dispatch") return AssignmentDispatch(params);
+  if (method == "mcode/assignment/list") return AssignmentList(params);
 
   throw RpcError::MethodNotFound(method);
 }
@@ -910,6 +928,27 @@ nlohmann::json Server::SessionSetConfigOption(const nlohmann::json& params) {
   return nlohmann::json{{"configOptions", ConfigOptions(*session)}};
 }
 
+namespace {
+
+// Marks a Session busy for the length of one of its Turns. While it is busy, the reports of its
+// assignments wait in AssignmentReportService instead of being appended to its ledger mid-Turn.
+class CoordinatorBusy {
+ public:
+  CoordinatorBusy(agent_modules::bunny::AssignmentReportService& reports, std::string session_id)
+      : reports_(reports), session_id_(std::move(session_id)) {
+    reports_.SetCoordinatorBusy(session_id_, true);
+  }
+  ~CoordinatorBusy() { reports_.SetCoordinatorBusy(session_id_, false); }
+  CoordinatorBusy(const CoordinatorBusy&) = delete;
+  CoordinatorBusy& operator=(const CoordinatorBusy&) = delete;
+
+ private:
+  agent_modules::bunny::AssignmentReportService& reports_;
+  const std::string session_id_;
+};
+
+}  // namespace
+
 app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
                                 const std::string& prompt, const std::string& session_id) {
   app::TurnService service(config_, store_);
@@ -937,6 +976,9 @@ app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
   // Every Turn of this process can delegate: the `task` tool is projected by the
   // Turn service from the runtime the ACP server owns.
   request.subagent = delegation_.get();
+  // The same queue `mcode/assignment/dispatch` dispatches through; the Turn offers assignment_create
+  // only to an ordinary conversation (turn_service.cc).
+  request.assignments = assignments_.get();
   for (const ClientMcpServer& server : session->mcp_servers) {
     request.session_mcp_servers.push_back(RuntimeMcpConfig(server));
   }
@@ -993,6 +1035,8 @@ app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
     SendUpdate(session->session_id, MessageChunk(message));
   };
 
+  // Released after the Turn returns, so reports that arrived during it are delivered then.
+  CoordinatorBusy busy(*assignment_reports_, session_id);
   return service.Run(request, events, &session->cancel);
 }
 
@@ -1993,6 +2037,192 @@ nlohmann::json Server::DelegationTranscript(const nlohmann::json& params) {
                       {"hasMore", window.has_more}};
   if (!window.next_cursor.empty()) body["nextCursor"] = window.next_cursor;
   return body;
+}
+
+nlohmann::json Server::AssignmentDispatch(const nlohmann::json& params) {
+  RequireRecord(params);
+  RejectUnknownKeys(params, {"sessionId", "goal", "doneWhen", "reportBack", "spaceId"});
+  const std::string session_id =
+      RequireText(params.value("sessionId", nlohmann::json()), "sessionId");
+  const std::string goal = RequireText(params.value("goal", nlohmann::json()), "goal");
+
+  std::vector<std::string> done_when;
+  if (params.contains("doneWhen") && !params["doneWhen"].is_null()) {
+    if (!params["doneWhen"].is_array()) {
+      throw RpcError::InvalidParams("doneWhen must be an array of strings.");
+    }
+    for (const nlohmann::json& item : params["doneWhen"]) {
+      done_when.push_back(RequireText(item, "doneWhen entries"));
+    }
+  }
+  bool report_back = true;
+  if (params.contains("reportBack") && !params["reportBack"].is_null()) {
+    if (!params["reportBack"].is_boolean()) {
+      throw RpcError::InvalidParams("reportBack must be a boolean.");
+    }
+    report_back = params["reportBack"].get<bool>();
+  }
+  std::string space_id;
+  if (params.contains("spaceId") && !params["spaceId"].is_null()) {
+    if (!params["spaceId"].is_string()) throw RpcError::InvalidParams("spaceId must be a string.");
+    space_id = shared::Trim(params["spaceId"].get<std::string>());
+  }
+
+  // Checked here rather than left to the factory: an unknown assigner must fail as not found and
+  // must not create the assignments directory.
+  protocol::SessionMetadata assigner;
+  std::string load_error;
+  if (!store_.Load(session_id, assigner, load_error)) {
+    throw RpcError::ResourceNotFound("Session " + session_id + " was not found.");
+  }
+
+  agent_modules::bunny::AssignmentRecord record;
+  shared::Error failure;
+  // The record and the place are read by the queue under its mutex, right after the admission pass:
+  // running when the task got a slot (its run has already started on another thread), else queued
+  // with its 1-based place. The RPC does not wait for the run.
+  int queue_position = -1;
+  if (!assignments_->Dispatch(session_id, goal, done_when, space_id, record, failure, report_back,
+                              &queue_position)) {
+    if (failure.code == "INVALID_ARGUMENT") throw RpcError::InvalidParams(failure.message);
+    if (failure.code == "TASK_SPAWN_FAILED") {
+      throw RpcError::Internal("TASK_SPAWN_FAILED: " + failure.message);
+    }
+    throw RpcError::Internal("cannot dispatch the assignment: " + failure.message);
+  }
+  nlohmann::json result{{"assignmentId", record.assignment_id},
+                        {"sessionId", record.session_id},
+                        {"state", agent_modules::bunny::AssignmentStateName(record.state)}};
+  if (queue_position > 0) result["queuePosition"] = queue_position;
+  return result;
+}
+
+nlohmann::json Server::AssignmentList(const nlohmann::json& params) {
+  RequireRecord(params);
+  RejectUnknownKeys(params, {"sessionId"});
+  const std::string session_id =
+      RequireText(params.value("sessionId", nlohmann::json()), "sessionId");
+
+  std::vector<agent_modules::bunny::AssignmentRecord> records;
+  shared::Error failure;
+  if (!assignment_store_->ListByAssigner(session_id, records, failure)) {
+    throw RpcError::Internal("cannot list assignments: " + failure.message);
+  }
+  nlohmann::json assignments = nlohmann::json::array();
+  for (const agent_modules::bunny::AssignmentRecord& record : records) {
+    assignments.push_back(nlohmann::json{
+        {"assignmentId", record.assignment_id},
+        {"sessionId", record.session_id},
+        {"spaceId", record.space_id},
+        {"goal", record.goal},
+        {"doneWhen", record.done_when},
+        {"reportBack", record.report_back},
+        {"state", agent_modules::bunny::AssignmentStateName(record.state)},
+        {"createdAt", record.created_at},
+        {"updatedAt", record.updated_at},
+    });
+  }
+  return nlohmann::json{{"assignments", assignments}};
+}
+
+namespace {
+
+// The prompt of an assignment's Turn: its goal, then the criteria for "done" when it has any.
+std::string AssignmentPrompt(const agent_modules::bunny::AssignmentRecord& record) {
+  std::string prompt = record.goal;
+  if (!record.done_when.empty()) {
+    prompt += "\n\nDone when:";
+    for (const std::string& criterion : record.done_when) prompt += "\n- " + criterion;
+  }
+  return prompt;
+}
+
+}  // namespace
+
+void Server::StartAssignmentRun(const agent_modules::bunny::AssignmentRecord& started) {
+  std::lock_guard<std::mutex> lock(runs_mutex_);
+  if (!runs_enabled_) {
+    deferred_runs_.push_back(started);
+    return;
+  }
+  run_threads_.emplace_back(&Server::RunAssignment, this, started);
+}
+
+void Server::EnableAssignmentRuns() {
+  {
+    std::lock_guard<std::mutex> lock(runs_mutex_);
+    runs_enabled_ = true;
+    for (const agent_modules::bunny::AssignmentRecord& record : deferred_runs_) {
+      run_threads_.emplace_back(&Server::RunAssignment, this, record);
+    }
+    deferred_runs_.clear();
+  }
+  // Retries the reports still awaiting from an earlier process.
+  assignment_reports_->Flush();
+}
+
+void Server::RunAssignment(agent_modules::bunny::AssignmentRecord record) {
+  agent_modules::subagent::ChildSpec spec;
+  spec.session_id = record.session_id;
+  spec.parent_session_id = record.assigner_session_id;
+  spec.description = record.goal;
+  spec.prompt = AssignmentPrompt(record);
+
+  agent_modules::subagent::ChildOutcome outcome;
+  try {
+    // A task Session this process has not attached (a queued task that starts after a restart) is
+    // loaded from disk first. A Session that is on no disk fails the run.
+    FindSession(nlohmann::json{{"sessionId", record.session_id}});
+    outcome = RunDelegatedTurn(spec);
+  } catch (const RpcError& failure) {
+    outcome.status = agent_modules::subagent::AgentStatus::kFailed;
+    outcome.error_message = failure.message;
+  } catch (const std::exception& failure) {
+    outcome.status = agent_modules::subagent::AgentStatus::kFailed;
+    outcome.error_message = failure.what();
+  }
+
+  // FinishRun frees the slot and starts the next queued task, if any. It retries a failed write
+  // under the retry policy, off the RPC thread; a write that still fails is warned about there, and
+  // the task stays running on disk until a restart marks it interrupted.
+  const agent_modules::bunny::AssignmentState final_state =
+      outcome.status == agent_modules::subagent::AgentStatus::kCompleted
+          ? agent_modules::bunny::AssignmentState::kCompleted
+          : agent_modules::bunny::AssignmentState::kFailed;
+  agent_modules::bunny::AssignmentRecord finished;
+  shared::Error failure;
+  if (!assignments_->FinishRun(record.assignment_id, final_state, finished, failure)) return;
+
+  // The report is added once per assignment_id, so a retry does not deliver it twice. A report that
+  // still cannot be added is warned about by the service.
+  shared::Error report_failure;
+  assignment_reports_->OnAssignmentFinishedWithRetry(record.assignment_id, outcome.final_text,
+                                                     report_failure);
+}
+
+void Server::JoinAssignmentRuns() {
+  for (;;) {
+    std::vector<std::thread> threads;
+    {
+      std::lock_guard<std::mutex> lock(runs_mutex_);
+      threads.swap(run_threads_);
+    }
+    // A run that finishes may start the next queued task, which adds to run_threads_; the loop
+    // picks those up.
+    if (threads.empty()) return;
+    for (std::thread& run : threads) run.join();
+  }
+}
+
+bool Server::DeliverAssignmentReport(const std::string& assigner_session_id,
+                                     const std::string& combined_text) {
+  protocol::SessionMetadata metadata;
+  std::string error;
+  if (!store_.Load(assigner_session_id, metadata, error)) return false;
+  agent_runtime::UserMessage report;
+  report.text = combined_text;
+  report.timestamp_ms = agent_runtime::NowMillis();
+  return store_.AppendLedger(metadata, {agent_runtime::Message(report)}, error);
 }
 
 std::shared_ptr<Server::SessionState> Server::FindSession(const nlohmann::json& params) {

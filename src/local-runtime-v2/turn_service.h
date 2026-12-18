@@ -25,6 +25,10 @@
 #include "protocol/local.h"
 #include "shared/error.h"
 
+namespace mcode::agent_modules::bunny {
+class AssignmentQueue;
+}
+
 namespace mcode::app {
 
 // A Session command that runs no Turn: a user's context reset, a manual /compact, and the idle
@@ -84,6 +88,10 @@ struct TurnRequest {
   // Hosts that own a delegation runtime project the `task` tool from it: a model
   // can then spawn a child Agent whose Turn this service runs.
   agent_modules::subagent::DelegationRuntime* subagent = nullptr;
+  // The host's assignment queue (the one `mcode/assignment/dispatch` dispatches through). Set, an
+  // ordinary conversation Session's Turn is offered `assignment_create` (assignment_tool.h); a task
+  // Session's Turn never is. Null where the host has no assignments, such as `mcode exec`.
+  agent_modules::bunny::AssignmentQueue* assignments = nullptr;
   // The threadGoal switch of config.yaml. On, the goal tools are offered even to a Session without
   // a goal; off, the Session's own goal (if any) still applies. See local-runtime-v2/goal_turn.h.
   bool thread_goal = false;

@@ -21,6 +21,8 @@
 #include <nlohmann/json.hpp>
 
 #include "acp/json_rpc.h"
+#include "agent-modules/bunny/assignment_queue.h"
+#include "agent-modules/bunny/assignment_report.h"
 #include "agent-modules/bunny/assignment_store.h"
 #include "agent-modules/goal/store.h"
 #include "agent-modules/subagent/runtime.h"
@@ -71,6 +73,8 @@ struct ClientMcpServer {
 class Server {
  public:
   Server(config::Config config, app::SessionStore& store, ServerOptions options);
+  // Joins the assignment runs still in flight (Serve joins them as well, when it ends).
+  ~Server();
 
   // Serves until the client closes stdin or `cancel` fires. Returns 0 normally.
   int Serve(std::istream& in, std::ostream& out, const std::atomic<bool>* cancel);
@@ -151,6 +155,26 @@ class Server {
   nlohmann::json DelegationStop(const nlohmann::json& params);
   nlohmann::json DelegationMessage(const nlohmann::json& params);
   nlohmann::json DelegationTranscript(const nlohmann::json& params);
+
+  // --- assignments ----------------------------------------------------------
+  // `mcode/assignment/dispatch` through assignments_ (the slot queue); `mcode/assignment/list` over
+  // assignment_store_.
+  nlohmann::json AssignmentDispatch(const nlohmann::json& params);
+  nlohmann::json AssignmentList(const nlohmann::json& params);
+  // The queue's start hook: starts a thread that runs the task's Turn. Never runs the Turn itself,
+  // since the queue calls it while its mutex is held. Before Serve has started, the start is kept
+  // and launched by EnableAssignmentRuns.
+  void StartAssignmentRun(const agent_modules::bunny::AssignmentRecord& started);
+  void EnableAssignmentRuns();
+  // Body of an assignment's thread: runs the task Session's Turn, moves the task to completed or
+  // failed through assignments_->FinishRun (which frees its slot, may start the next queued task and
+  // retries a failed write), then hands the final answer to assignment_reports_ with retries.
+  void RunAssignment(agent_modules::bunny::AssignmentRecord record);
+  // Waits until no assignment thread is left, including the ones a finishing run started.
+  void JoinAssignmentRuns();
+  // The DeliverFn of assignment_reports_: appends the combined report to the coordinator's ledger.
+  bool DeliverAssignmentReport(const std::string& assigner_session_id,
+                               const std::string& combined_text);
 
   // --- helpers --------------------------------------------------------------
   std::shared_ptr<SessionState> FindSession(const nlohmann::json& params);
@@ -242,6 +266,22 @@ class Server {
   bool extension_notifications_ = false;
   std::unique_ptr<agent_modules::goal::Store> goals_;
   std::unique_ptr<agent_modules::subagent::DelegationRuntime> delegation_;
+  // Assignments under <dataDir>/bunny/assignments; their task Sessions come from
+  // AssignmentSessionFactory(). Dispatch goes through assignments_ (the concurrency slots of
+  // `assignmentConcurrency`); list reads the store. assignments_ holds a reference to the store, so
+  // it is declared after it and destroyed first.
+  std::unique_ptr<agent_modules::bunny::AssignmentStore> assignment_store_;
+  std::unique_ptr<agent_modules::bunny::AssignmentQueue> assignments_;
+  // Reports of finished assignments, delivered into the coordinators' ledgers. It refers to
+  // assignment_store_, so it is declared after it and destroyed before it.
+  std::unique_ptr<agent_modules::bunny::AssignmentReportService> assignment_reports_;
+  // Assignment threads. runs_mutex_ is taken only to change these fields, never while a Turn runs,
+  // and it is taken after the queue's mutex, never before it. Starts made before Serve are kept in
+  // deferred_runs_ until Serve has its connection.
+  std::mutex runs_mutex_;
+  bool runs_enabled_ = false;
+  std::vector<agent_modules::bunny::AssignmentRecord> deferred_runs_;
+  std::vector<std::thread> run_threads_;
 };
 
 // True unless `<data_dir>/config.yaml` sets `threadGoal: false`

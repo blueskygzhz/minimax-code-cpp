@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "config/model_catalog.h"
@@ -232,6 +233,32 @@ bool ApplyDocument(const json& document, const fs::path& source, Config& config,
   if (document.contains("beta") && document["beta"].is_object() &&
       document["beta"].contains("ptc") && document["beta"]["ptc"].is_boolean()) {
     config.ptc_enabled = document["beta"]["ptc"].get<bool>();
+  }
+  if (document.contains("ptcScripts")) {
+    const json& scripts = document["ptcScripts"];
+    if (!scripts.is_array()) {
+      error = source.string() + ": ptcScripts must be a list of directory paths";
+      return false;
+    }
+    config.ptc_scripts.clear();
+    for (const json& entry : scripts) {
+      if (!entry.is_string() || shared::Trim(entry.get<std::string>()).empty()) {
+        error = source.string() + ": ptcScripts entries must be non-empty directory paths";
+        return false;
+      }
+      fs::path directory = shared::Trim(entry.get<std::string>());
+      if (directory.is_relative()) directory = source.parent_path() / directory;
+      config.ptc_scripts.push_back(directory.lexically_normal().string());
+    }
+  }
+  if (document.contains("assignmentConcurrency")) {
+    const json& concurrency = document["assignmentConcurrency"];
+    if (!concurrency.is_number_integer() || concurrency.get<long long>() < 1 ||
+        concurrency.get<long long>() > std::numeric_limits<int>::max()) {
+      error = source.string() + ": assignmentConcurrency must be a positive integer";
+      return false;
+    }
+    config.assignment_concurrency = concurrency.get<int>();
   }
   if (document.contains("permission")) {
     const json& permission = document["permission"];

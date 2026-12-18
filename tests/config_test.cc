@@ -192,6 +192,32 @@ TEST_F(ConfigTest, McpToolSearchDefaultsWhenUnset) {
   EXPECT_EQ(config.mcp_tool_search.min_defer_count, 1);
 }
 
+TEST_F(ConfigTest, ParsesAssignmentConcurrency) {
+  const fs::path path = root_ / "config.yaml";
+  Config config;
+  std::string error;
+  // Unset: the default of 20 concurrent assignments.
+  std::ofstream(path) << "model: minimax/MiniMax-M3\n";
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_EQ(config.assignment_concurrency, 20);
+
+  std::ofstream(path) << "assignmentConcurrency: 2\n";
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_EQ(config.assignment_concurrency, 2);
+}
+
+TEST_F(ConfigTest, RejectsNonPositiveOrNonIntegerAssignmentConcurrency) {
+  const fs::path path = root_ / "config.yaml";
+  Config config;
+  std::string error;
+  for (const char* value : {"0", "-1", "1.5", "many", "null"}) {
+    std::ofstream(path) << "assignmentConcurrency: " << value << "\n";
+    error.clear();
+    EXPECT_FALSE(LoadConfigFile(path, config, error)) << value;
+    EXPECT_NE(error.find("assignmentConcurrency"), std::string::npos) << value << ": " << error;
+  }
+}
+
 TEST_F(ConfigTest, RejectsInvalidIndentation) {
   nlohmann::json document;
   std::string error;

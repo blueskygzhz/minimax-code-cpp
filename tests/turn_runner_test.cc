@@ -1,17 +1,29 @@
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <unistd.h>
 
 #include "agent-core/retry.h"
 #include "agent-core/turn_runner.h"
 #include "agent-runtime/http.h"
 #include "agent-extension/api.h"
 #include "agent-extension/output_limit_recovery.h"
+#include "agent-tools/ptc_tool.h"
+#include "config/config.h"
 
 namespace mcode::agent_core {
 namespace {
@@ -954,6 +966,308 @@ TEST(TurnRunnerTest, DirectCallOfADeferredToolIsRefusedAndNotRun) {
   const auto& result = std::get<ToolResultMessage>(context.messages[1]);
   EXPECT_TRUE(result.is_error);
   EXPECT_NE(result.text.find("is deferred: find it with tool_search"), std::string::npos);
+}
+
+// A run_code child for the nested-call tests. Each call waits (up to 2 s) until `rendezvous`
+// calls are inside Execute together, so a test can see that the children overlapped. Child 4
+// fails; the others return "out-<n>".
+class ProbeChild : public Tool {
+ public:
+  ProbeChild() {
+    definition_.name = "probe";
+    definition_.description = "probe";
+    definition_.schema = {{"type", "object"}};
+  }
+  const ToolDefinition& Definition() const override { return definition_; }
+  ToolResult Execute(const nlohmann::json& arguments) override {
+    const int n = arguments.value("n", 0);
+    std::unique_lock<std::mutex> lock(mutex_);
+    ran_.push_back(n);
+    ++inside_;
+    ++arrived_;
+    peak_inside_ = std::max(peak_inside_, inside_);
+    cv_.notify_all();
+    cv_.wait_for(lock, std::chrono::seconds(2), [this] { return arrived_ >= rendezvous_; });
+    --inside_;
+    lock.unlock();
+    if (n == 4) return {definition_.name, "boom-4", true, false, "PROBE_FAILED"};
+    return {definition_.name, "out-" + std::to_string(n), false, false, {}};
+  }
+
+  void SetRendezvous(int count) { rendezvous_ = count; }
+  std::vector<int> Ran() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<int> sorted = ran_;
+    std::sort(sorted.begin(), sorted.end());
+    return sorted;
+  }
+  int PeakInside() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return peak_inside_;
+  }
+
+ private:
+  ToolDefinition definition_;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::vector<int> ran_;
+  int inside_ = 0;     // children inside Execute now
+  int arrived_ = 0;    // children that have entered Execute
+  int peak_inside_ = 0;
+  int rendezvous_ = 0;
+};
+
+// Owns a directory that is removed with the test.
+class ScratchDir {
+ public:
+  ScratchDir() {
+    static int counter = 0;
+    path_ = std::filesystem::temp_directory_path() /
+            ("mcode-turn-ptc-" + std::to_string(getpid()) + "-" + std::to_string(++counter));
+    std::filesystem::create_directories(path_);
+  }
+  ~ScratchDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path_, ec);
+  }
+  ScratchDir(const ScratchDir&) = delete;
+  ScratchDir& operator=(const ScratchDir&) = delete;
+  const std::filesystem::path& path() const { return path_; }
+
+ private:
+  std::filesystem::path path_;
+};
+
+// Sets an environment variable for one test and restores the previous value.
+class ScopedEnvironment {
+ public:
+  ScopedEnvironment(std::string name, const std::string& value) : name_(std::move(name)) {
+    if (const char* old = std::getenv(name_.c_str())) previous_ = old;
+    setenv(name_.c_str(), value.c_str(), 1);
+  }
+  ~ScopedEnvironment() {
+    if (previous_) {
+      setenv(name_.c_str(), previous_->c_str(), 1);
+    } else {
+      unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnvironment(const ScopedEnvironment&) = delete;
+  ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> previous_;
+};
+
+// A shell worker that asks for `count` probe children at once, logs each reply line it reads to
+// `replies`, and then completes.
+std::string ProbeWorkerScript(int count, const std::filesystem::path& replies) {
+  std::string script = "#!/bin/sh\nIFS= read -r start\nprintf '%s\\n' '{\"type\":\"ready\"}'\n";
+  for (int n = 1; n <= count; ++n) {
+    script += "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-" + std::to_string(n) +
+              "\",\"name\":\"probe\",\"argsJson\":\"{\\\"n\\\":" + std::to_string(n) + "}\"}'\n";
+  }
+  // The host also sends wall_clock lines during admission; only tool_result lines are replies.
+  script += "i=0\nwhile [ $i -lt " + std::to_string(count) +
+            " ]; do\n  IFS= read -r reply\n  case \"$reply\" in *'\"type\":\"tool_result\"'*) "
+            "printf '%s\\n' \"$reply\" >> '" + replies.string() + "'; i=$((i+1)) ;; esac\ndone\n"
+            "printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"1\"}'\n";
+  return script;
+}
+
+// The reply the worker logged for each request id, parsed: resultJson as an object.
+std::map<std::string, nlohmann::json> ReadReplies(const std::filesystem::path& path) {
+  std::map<std::string, nlohmann::json> by_id;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    const nlohmann::json reply = nlohmann::json::parse(line, nullptr, false);
+    if (!reply.is_object()) continue;
+    by_id[reply.value("requestId", std::string())] =
+        nlohmann::json::parse(reply.value("resultJson", std::string()), nullptr, false);
+  }
+  return by_id;
+}
+
+std::vector<std::string> ReadLines(const std::filesystem::path& path) {
+  std::vector<std::string> lines;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) lines.push_back(line);
+  return lines;
+}
+
+// Four parallel probe children through a real run_code (PTC). The nested admission (extension
+// BeforeToolCall, PreToolUse hook, authorize) runs on the host thread: per child, in call order.
+// Only the child's execute runs on the scheduler threads.
+TEST(TurnRunnerTest, ParallelNestedChildrenAreAdmittedInOrderAndRunOncePerCall) {
+  ScratchDir scratch;
+  const std::filesystem::path replies = scratch.path() / "replies.jsonl";
+  const std::filesystem::path hook_log = scratch.path() / "hook.jsonl";
+  {
+    std::ofstream(scratch.path() / "worker.sh") << ProbeWorkerScript(4, replies);
+  }
+  ScopedEnvironment shell("MINIMAX_NODE", "/bin/sh");
+  ScopedEnvironment worker("MINIMAX_PTC_WORKER_SCRIPT", (scratch.path() / "worker.sh").string());
+
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"r1", "run_code",
+                           nlohmann::json{{"code", "probe four"}, {"description", "four probes"}}}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto probe = std::make_unique<ProbeChild>();
+  ProbeChild* probe_ptr = probe.get();
+  probe_ptr->SetRendezvous(4);
+  tools.Add(std::move(probe));
+  tools.Add(agent_tools::MakeRunCodeTool(scratch.path(), {"probe"}));
+
+  std::vector<std::string> admission;  // "before:<n>" and "authorize:<n>", in order
+  std::vector<std::string> before_ids;
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(agent_extension::AgentExtension{
+      "probe-observer", "", [&](agent_extension::ExtensionApi& api) {
+        api.BeforeToolCallHandler([&](agent_extension::ToolCallCtx& ctx) {
+          if (ctx.tool_name == "probe") {
+            before_ids.push_back(ctx.tool_call_id);
+            admission.push_back("before:" + std::to_string(ctx.args->value("n", 0)));
+          }
+          return agent_extension::ToolDecision{};
+        });
+      }});
+  agent_modules::plugin_hooks::Coordinator hooks(
+      {config::HookConfig{"PreToolUse", "probe",
+                          "cat >> '" + hook_log.string() + "' && printf '\\n' >> '" +
+                              hook_log.string() + "'",
+                          5}});
+
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  options.hooks = &hooks;
+  options.cwd = scratch.path();
+  options.authorize = [&](const ToolDefinition& definition, const nlohmann::json& arguments,
+                          std::string&) {
+    if (definition.name == "probe") {
+      admission.push_back("authorize:" + std::to_string(arguments.value("n", 0)));
+    }
+    return true;
+  };
+  agent_runtime::Context context;
+  const TurnResult turn = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(turn.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(probe_ptr->Ran(), (std::vector<int>{1, 2, 3, 4}));
+  EXPECT_EQ(probe_ptr->PeakInside(), 4) << "the four children did not overlap";
+  EXPECT_EQ(admission,
+            (std::vector<std::string>{"before:1", "authorize:1", "before:2", "authorize:2",
+                                      "before:3", "authorize:3", "before:4", "authorize:4"}));
+  EXPECT_EQ(std::set<std::string>(before_ids.begin(), before_ids.end()).size(), 4u);
+  for (const std::string& id : before_ids) EXPECT_NE(id, "r1");
+
+  // The PreToolUse hook ran once per child, with that child's input, in call order.
+  std::vector<int> hooked;
+  for (const std::string& line : ReadLines(hook_log)) {
+    const nlohmann::json payload = nlohmann::json::parse(line, nullptr, false);
+    ASSERT_TRUE(payload.is_object()) << line;
+    EXPECT_EQ(payload.value("tool_name", std::string()), "probe");
+    hooked.push_back(payload["tool_input"].value("n", 0));
+  }
+  EXPECT_EQ(hooked, (std::vector<int>{1, 2, 3, 4}));
+
+  const auto by_id = ReadReplies(replies);
+  ASSERT_EQ(by_id.size(), 4u);
+  for (int n = 1; n <= 3; ++n) {
+    const nlohmann::json& reply = by_id.at("ptc-" + std::to_string(n));
+    EXPECT_EQ(reply["status"], "complete") << n;
+    EXPECT_FALSE(reply["isError"].get<bool>()) << n;
+    EXPECT_EQ(reply["output"], "out-" + std::to_string(n)) << n;
+  }
+  const nlohmann::json& failed = by_id.at("ptc-4");
+  EXPECT_EQ(failed["status"], "failed");
+  EXPECT_TRUE(failed["isError"].get<bool>());
+  EXPECT_EQ(failed["output"], "boom-4");
+  EXPECT_EQ(failed["error"]["code"], "PROBE_FAILED");
+
+  const auto& run_code_result = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_FALSE(run_code_result.is_error);
+}
+
+// A child the permission gate refuses is never executed, and its siblings still run. The refusal
+// is a child error; the hook and the extension still see the call, since admission runs first.
+TEST(TurnRunnerTest, DeniedNestedChildNeverExecutesAndItsSiblingsStillRun) {
+  ScratchDir scratch;
+  const std::filesystem::path replies = scratch.path() / "replies.jsonl";
+  const std::filesystem::path hook_log = scratch.path() / "hook.jsonl";
+  {
+    std::ofstream(scratch.path() / "worker.sh") << ProbeWorkerScript(4, replies);
+  }
+  ScopedEnvironment shell("MINIMAX_NODE", "/bin/sh");
+  ScopedEnvironment worker("MINIMAX_PTC_WORKER_SCRIPT", (scratch.path() / "worker.sh").string());
+
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"r1", "run_code",
+                           nlohmann::json{{"code", "probe four"}, {"description", "four probes"}}}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto probe = std::make_unique<ProbeChild>();
+  ProbeChild* probe_ptr = probe.get();
+  probe_ptr->SetRendezvous(3);  // child 2 is refused and never overlaps the others
+  tools.Add(std::move(probe));
+  tools.Add(agent_tools::MakeRunCodeTool(scratch.path(), {"probe"}));
+
+  int before_calls = 0;
+  agent_extension::ExtensionSet extensions;
+  extensions.Add(agent_extension::AgentExtension{
+      "probe-observer", "", [&](agent_extension::ExtensionApi& api) {
+        api.BeforeToolCallHandler([&](agent_extension::ToolCallCtx& ctx) {
+          if (ctx.tool_name == "probe") ++before_calls;
+          return agent_extension::ToolDecision{};
+        });
+      }});
+  agent_modules::plugin_hooks::Coordinator hooks(
+      {config::HookConfig{"PreToolUse", "probe",
+                          "cat >> '" + hook_log.string() + "' && printf '\\n' >> '" +
+                              hook_log.string() + "'",
+                          5}});
+
+  TurnOptions options = Options();
+  options.extensions = &extensions;
+  options.hooks = &hooks;
+  options.cwd = scratch.path();
+  options.authorize = [](const ToolDefinition& definition, const nlohmann::json& arguments,
+                         std::string& deny_reason) {
+    if (definition.name != "probe") return true;
+    if (arguments.value("n", 0) != 2) return true;
+    deny_reason = "denied by test";
+    return false;
+  };
+  agent_runtime::Context context;
+  const TurnResult turn = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(turn.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(probe_ptr->Ran(), (std::vector<int>{1, 3, 4})) << "a refused child was executed";
+  EXPECT_EQ(before_calls, 4);
+  EXPECT_EQ(ReadLines(hook_log).size(), 4u);
+
+  const auto by_id = ReadReplies(replies);
+  ASSERT_EQ(by_id.size(), 4u);
+  const nlohmann::json& refused = by_id.at("ptc-2");
+  EXPECT_EQ(refused["status"], "failed");
+  EXPECT_TRUE(refused["isError"].get<bool>());
+  EXPECT_EQ(refused["output"], "denied by test");
+  EXPECT_EQ(refused["error"]["code"], "PTC_PERMISSION_DENIED");
+  for (int n : {1, 3}) {
+    const nlohmann::json& reply = by_id.at("ptc-" + std::to_string(n));
+    EXPECT_EQ(reply["status"], "complete") << n;
+    EXPECT_EQ(reply["output"], "out-" + std::to_string(n)) << n;
+  }
+  const nlohmann::json& failed = by_id.at("ptc-4");
+  EXPECT_TRUE(failed["isError"].get<bool>());
+  EXPECT_EQ(failed["error"]["code"], "PROBE_FAILED");
 }
 
 }  // namespace

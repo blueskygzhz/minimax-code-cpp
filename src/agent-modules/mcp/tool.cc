@@ -37,10 +37,11 @@ std::string RenderResult(const nlohmann::json& result) {
 }
 
 ServerTool::ServerTool(std::shared_ptr<StdioClient> client, std::string runtime_name,
-                       ToolDefinition definition)
+                       ToolDefinition definition, const std::atomic<bool>* cancel)
     : client_(std::move(client)),
       runtime_name_(std::move(runtime_name)),
-      server_tool_(std::move(definition)) {
+      server_tool_(std::move(definition)),
+      cancel_(cancel) {
   projected_.name = runtime_name_;
   projected_.description = server_tool_.description;
   projected_.schema = server_tool_.input_schema.is_object() ? server_tool_.input_schema
@@ -52,7 +53,8 @@ agent_core::ToolResult ServerTool::Execute(const nlohmann::json& arguments) {
   if (!client_) return {projected_.name, "The MCP server is not running.", true};
   nlohmann::json result;
   std::string error;
-  if (!client_->CallTool(server_tool_.name, arguments, result, error)) {
+  if (!client_->CallTool(server_tool_.name, arguments, result, error, cancel_)) {
+    if (error == kCancelledError) return {projected_.name, "MCP call cancelled.", true};
     return {projected_.name, "MCP call failed: " + error, true};
   }
   const bool is_error = result.is_object() && result.value("isError", false);

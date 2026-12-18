@@ -23,6 +23,7 @@
 #include "agent-modules/skills/registry.h"
 #include "shared/jsonl.h"
 #include "agent-tools/builtin_tools.h"
+#include "agent-tools/ptc_script.h"
 #include "agent-tools/ptc_tool.h"
 #include "agent-tools/tool_search.h"
 #include "agent-modules/context-manager/compaction.h"
@@ -32,6 +33,8 @@
 #include "agent-modules/context-manager/provider_budget.h"
 #include "agent-modules/context-manager/summarizer.h"
 #include "agent-modules/acp-tool/acp_tool.h"
+#include "agent-modules/bunny/assignment_queue.h"
+#include "agent-modules/bunny/assignment_tool.h"
 #include "agent-modules/mcp/client.h"
 #include "agent-modules/mcp/tool.h"
 #include "agent-modules/mcp/tool_name.h"
@@ -69,6 +72,16 @@ constexpr char kLightweightSystemPrompt[] =
 bool IsLightweightRootSession(const protocol::SessionMetadata& session) {
   return session.context_mode == protocol::ContextMode::kLightweight && session.has_session_kind &&
          session.kind == protocol::SessionKind::kConversation && session.parent_session_id.empty();
+}
+
+// Whether a Session's Turns are offered `assignment_create`: an ordinary conversation, not a
+// lightweight one. A task Session (kTask: a dispatched or delegated child) never is, because a task
+// that dispatched tasks could recurse without bound. The kind is what tells them apart: a child is
+// created with kTask (server.cc CreateDelegatedSession), and only kConversation is an ordinary
+// Session. Peek, channel and cron Sessions are not kConversation and are left out as well.
+bool CanDispatchAssignments(const protocol::SessionMetadata& session) {
+  return session.kind == protocol::SessionKind::kConversation &&
+         session.context_mode != protocol::ContextMode::kLightweight;
 }
 
 std::string ModelReferenceOf(const agent_runtime::ModelReference& reference) {
@@ -562,6 +575,12 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
       tools.Add(std::move(tool));
     }
   }
+  // Assignments (assignment_tool.h): the model dispatches a task from an ordinary conversation.
+  // Registered before the PTC block below, so run_code sees it as a direct-only tool.
+  if (request.assignments != nullptr && CanDispatchAssignments(session)) {
+    tools.Add(agent_modules::bunny::MakeAssignmentCreateTool(*request.assignments,
+                                                             session.session_id));
+  }
   // --- MCP servers -----------------------------------------------------------
   std::vector<std::shared_ptr<mcp::StdioClient>> mcp_clients;
   // Run servers overlay the configured ones; a same-name Run server replaces the configured one.
@@ -612,7 +631,7 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
       } catch (const std::exception&) {
         continue;
       }
-      tools.Add(std::make_unique<mcp::ServerTool>(client, runtime_name, definition));
+      tools.Add(std::make_unique<mcp::ServerTool>(client, runtime_name, definition, cancel));
     }
     mcp_clients.push_back(std::move(client));
   }
@@ -947,6 +966,10 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   std::set<std::string> ptc_hidden_children;
   std::string ptc_prompt_section;
   if (ptc_enabled && !IsLightweightRootSession(session)) {
+    // The Session's saved run_code scripts (upstream save_run_code_script). The tool is a direct-only
+    // name, so it is never a run_code child, and it is added before the child names are read.
+    const std::filesystem::path ptc_scripts_dir = paths.dir / "ptc-scripts";
+    tools.Add(agent_tools::MakeSaveRunCodeScriptTool(ptc_scripts_dir));
     std::vector<std::string> child_names;
     for (agent_core::Tool* tool : tools.All()) {
       if (tool->Definition().name == "run_code") continue;
@@ -973,8 +996,16 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
       if (!artifact) return std::nullopt;
       return artifact->reference;
     };
+    // The Session's stored values (upstream withStore): only a PTC Turn binds `store` and `load`.
+    const agent_tools::PtcStoreHandle ptc_store =
+        std::make_shared<agent_tools::PtcSessionStore>(paths.dir / "ptc-store");
+    // What `import()` may read: the configured directories, then the Session's saved scripts.
+    std::vector<std::filesystem::path> script_roots(config_.ptc_scripts.begin(),
+                                                    config_.ptc_scripts.end());
+    script_roots.push_back(ptc_scripts_dir);
     tools.Add(agent_tools::MakeRunCodeTool(request.workspace, std::move(child_names), cancel,
-                                           &ptc_turn_deadline_ms, run_code_artifact));
+                                           &ptc_turn_deadline_ms, run_code_artifact, nullptr,
+                                           ptc_store, std::move(script_roots)));
   }
   // Built once the Turn's tools are known: the PTC section names this Turn's built-in children.
   prompt_options.ptc_section = ptc_prompt_section;
@@ -1066,7 +1097,9 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   // Thread Goal continuation (upstream continuation.ts): every Turn settles its tokens to the
   // Session's goal, and an active goal starts another Turn of this Run with the same Session and
   // history, until the goal stops or the Run reaches its Turn limit. The hidden continuation
-  // message stays in the history like upstream's internal-context steering.
+  // message stays in the history like upstream's internal-context steering. A goal that completes
+  // or reaches its budget ends the Run with one hidden closing Turn (upstream final reply / budget
+  // summary): its tool calls are refused, its tokens are settled, and nothing follows it.
   std::optional<goal_turn::GoalRun> goal_run;
   if (goal.enabled() && !lightweight_root) {
     goal_turn::GoalRun run;
@@ -1081,6 +1114,23 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
       last = ac::RunTurn(*provider, model, context, turn_tools, events, turn_options);
       ++turns;
       turn = goal_turn::Combine(turn, last);
+    }
+    if (run.closing) {
+      if (!last.final_text.empty()) {
+        store_.AppendDisplay(session, "assistant", last.final_text, error);
+      }
+      context.messages.push_back(ar::UserMessage{run.closing->message, ar::NowMillis()});
+      ac::TurnOptions closing_options = turn_options;
+      const std::string refusal = run.closing->refusal;
+      closing_options.authorize = [refusal](const ac::ToolDefinition&, const nlohmann::json&,
+                                            std::string& deny_reason) {
+        deny_reason = refusal;
+        return false;
+      };
+      last = ac::RunTurn(*provider, model, context, turn_tools, events, closing_options);
+      ++turns;
+      turn = goal_turn::Combine(turn, last);
+      goal.SettleClosing(last, turns, run);
     }
     if (!run.goal_id.empty()) {
       goal_run = run;

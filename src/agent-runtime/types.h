@@ -75,9 +75,12 @@ struct AssistantMessage {
 struct ToolResultMessage {
   std::string tool_call_id;
   std::string tool_name;
-  std::string text;  // tool output; images are not supported yet
+  std::string text;  // tool output
   bool is_error = false;
   std::int64_t timestamp_ms = 0;
+  // Media the tool result carries beside its text: [{"mime", "data_base64"}]. Null when none.
+  // Providers do not serialize it yet.
+  nlohmann::json media;
 };
 
 using Message = std::variant<UserMessage, AssistantMessage, ToolResultMessage>;

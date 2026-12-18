@@ -237,6 +237,143 @@ if (!buildOk) {
     run.status === 0 ? 'dispatch creates readable task Sessions under the assigner; report_back kept; spawn failure writes nothing' : 'see the failing tests');
 }
 
+// S15: assignment dispatch over RPC (P17b entry point).
+if (!buildOk) {
+  record('S15', 'assignment dispatch RPC', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentRpc*:AssignmentSession*');
+  record('S15', 'assignment dispatch RPC', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'mcode/assignment/dispatch creates readable task Sessions; errors write nothing' : 'see the failing tests');
+}
+
+// S16: assignment event ledger and startup recovery (P17c).
+if (!buildOk) {
+  record('S16', 'assignment event ledger and recovery (P17c)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentLedger*');
+  record('S16', 'assignment event ledger and recovery (P17c)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? '9 tests: ordered events, rebuild from ledger, dedupe, seq gaps, failed appends roll back' : 'see the failing tests');
+}
+
+// S17: assignment concurrency slots and queue at the library level (P17d).
+if (!buildOk) {
+  record('S17', 'assignment slots and queue (P17d)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentSlots*:AssignmentQueueRpc*');
+  record('S17', 'assignment slots and queue (P17d)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? '14 library tests + 4 RPC tests: limit FIFO, waiting frees a slot, production RPC queues the third' : 'see the failing tests');
+}
+
+// S18: assignment report merge at the library level (P17e).
+if (!buildOk) {
+  record('S18', 'assignment report merge (P17e, library)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentReport*');
+  record('S18', 'assignment report merge (P17e, library)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? '10 tests: busy coordinator holds reports, single merged delivery, retry, restart, dedupe' : 'see the failing tests');
+}
+
+// S19: /goal closing turns: final reply after complete, budget summary after budget_limited (P20).
+if (!buildOk) {
+  record('S19', '/goal final reply and budget summary turns', 'SKIP', 'build failed');
+} else {
+  const run = gtest('GoalTurnTest.*:GoalToolTest.*');
+  record('S19', '/goal final reply and budget summary turns', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'complete -> one final reply turn; budget_limited -> one summary turn; closing turns refuse tools' : 'see the failing tests');
+}
+
+// S20: child result data projection for bash, read and task tools (P10).
+if (!buildOk) {
+  record('S20', 'child result structured data (P10)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('PtcDataProjection*');
+  record('S20', 'child result structured data (P10)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? '13 tests: bash exitCode, whitelist, 16 KiB cap, output/isError unchanged' : 'see the failing tests');
+}
+
+// S21: MCP stdio calls end when the Turn is cancelled (P8, MCP part).
+if (!buildOk) {
+  record('S21', 'MCP stdio cancellation (P8)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('McpCancel*');
+  record('S21', 'MCP stdio cancellation (P8)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'cancel returns in ~300 ms, notifications/cancelled sent, late reply dropped, turn-level cancel' : 'see the failing tests');
+}
+
+// S22: batch clock, admission pause, bash extension, and the real worker following them (P9).
+if (!buildOk) {
+  record('S22', 'batch clock, admission pause, bash extension (P9)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('PtcBatchClock*:ToolsTest.RunCode*:TurnRunnerTest.*:TurnServiceTest.*', e2eNode ? { MCODE_PTC_E2E_NODE: e2eNode } : {});
+  record('S22', 'batch clock, admission pause, bash extension (P9)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'same-reply run_code share one clock; expiry refused; admission pauses; bash extends; real worker follows' : 'see the failing tests');
+}
+
+// S23: worker feed does not deadlock with a flooding worker, and parallel nested children are admitted in order (P7).
+if (!buildOk) {
+  record('S23', 'PTC pipe backpressure and parallel admission (P7)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('ToolsTest.RunCodeLargeChildResult*:TurnRunnerTest.ParallelNestedChildren*');
+  record('S23', 'PTC pipe backpressure and parallel admission (P7)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? '1 MiB child result delivered while the worker floods stdout; 4 children overlap, admitted in order' : 'see the failing tests');
+}
+
+// S24: run_code store/load across runs (P11). The end-to-end part needs Node.js >= 16.
+if (!buildOk) {
+  record('S24', 'run_code store/load (P11)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('PtcStore*:PtcStoreHost.*', e2eNode ? { MCODE_PTC_E2E_NODE: e2eNode } : {});
+  if (run.status !== 0) record('S24', 'run_code store/load (P11)', 'FAIL', 'see the failing tests');
+  else if (!e2eNode) record('S24', 'run_code store/load (P11)', 'SKIP', 'store storage tests ran; end-to-end needs Node.js >= 16');
+  else record('S24', 'run_code store/load (P11)', 'PASS', 'values persist across runs per Session; limits and key rules enforced; end-to-end with real worker');
+}
+
+// S25: script import from allowed roots and saved scripts (P12). The end-to-end part needs Node.js >= 16.
+if (!buildOk) {
+  record('S25', 'script import and saved scripts (P12)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('PtcScript*:PtcStore*:ToolsTest.RunCode*', e2eNode ? { MCODE_PTC_E2E_NODE: e2eNode } : {});
+  if (run.status !== 0) record('S25', 'script import and saved scripts (P12)', 'FAIL', 'see the failing tests');
+  else if (!e2eNode) record('S25', 'script import and saved scripts (P12)', 'SKIP', 'path and save tests ran; import end-to-end needs Node.js >= 16');
+  else record('S25', 'script import and saved scripts (P12)', 'PASS', 'import from allowed roots (escapes refused), save_run_code_script never overwrites, end-to-end with real worker');
+}
+
+// S26: retained facts on run_code results and media carried on the tool result (P13).
+if (!buildOk) {
+  record('S26', 'retained facts and media (P13)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('PtcRetained*:PtcDataProjection*:ToolsTest.RunCode*:TurnRunnerTest.*', e2eNode ? { MCODE_PTC_E2E_NODE: e2eNode } : {});
+  record('S26', 'retained facts and media (P13)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'truncation, bash_exit, child_error, delivery_incomplete facts; media on ToolResult (not sent to providers)' : 'see the failing tests');
+}
+
+// S27: a dispatched assignment runs its child Turn, completes, and reports once to its assigner (P17 driver).
+if (!buildOk) {
+  record('S27', 'assignment execution driver (P17)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentDriver*:AssignmentQueueRpc*:AssignmentRpc*:AssignmentReport*');
+  record('S27', 'assignment execution driver (P17)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'dispatch runs the child Turn; completed/failed written back; slot freed; one report to the assigner; RPC does not block' : 'see the failing tests');
+}
+
+// S28: assignment reliability: write-back and report retries, leftover running tasks interrupted on restart (P17).
+if (!buildOk) {
+  record('S28', 'assignment reliability (P17)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentReliability*');
+  record('S28', 'assignment reliability (P17)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'terminal write retried; gives up with warning and stays running; report retried exactly once; leftover running interrupted on restart' : 'see the failing tests');
+}
+
+// S29: the model can dispatch an assignment with assignment_create (P17 model tool).
+if (!buildOk) {
+  record('S29', 'assignment_create model tool (P17)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentToolTest.*');
+  record('S29', 'assignment_create model tool (P17)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'tool dispatches through the same path as the RPC; no model parameter; task sessions do not get it; PTC keeps it top-level' : 'see the failing tests');
+}
+
 // Plan status: open items are reported, and fail only under --strict.
 const plan = readPlan();
 const open = plan.filter((item) => item.status !== 'aligned');

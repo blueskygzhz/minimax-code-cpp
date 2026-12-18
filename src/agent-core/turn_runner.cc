@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <deque>
 #include <set>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <optional>
 #include <thread>
 
@@ -136,6 +138,89 @@ Attempt StreamOnce(ar::Provider& provider, const ar::ModelConfig& model,
     attempt.message.error_message = LoopMessage(*attempt.loop);
   }
   return attempt;
+}
+
+// Upstream PTC data cap: a child's structured data above 16 KiB is left out and flagged.
+constexpr std::size_t kNestedDataMaxBytes = 16 * 1024;
+
+// The task tools answer in text: `<task_output status="...">` and `<task_stop status="...">`
+// open with their status, and a single-task `task_query` renders `- <id> [subagent/<status>]`.
+std::string TaskStatusOf(const std::string& tool_name, const std::string& task_id,
+                         const std::string& text) {
+  // Returns the text between `prefix` and the first `terminator` after it, or nothing.
+  const auto between = [&text](const std::string& prefix, char terminator) {
+    if (text.rfind(prefix, 0) != 0) return std::string();
+    const std::size_t end = text.find(terminator, prefix.size());
+    if (end == std::string::npos) return std::string();
+    return text.substr(prefix.size(), end - prefix.size());
+  };
+  if (tool_name == "task_query") return between("- " + task_id + " [subagent/", ']');
+  return between("<" + tool_name + " status=\"", '"');
+}
+
+// One key per assistant reply in the process: a nested tool keys its shared program clock by it.
+std::uint64_t NextReplyKey() {
+  static std::atomic<std::uint64_t> next{1};
+  return next.fetch_add(1);
+}
+
+// Holds the admission of one nested call open until End or the end of the scope (see NestedTool).
+class NestedAdmission {
+ public:
+  explicit NestedAdmission(NestedTool* tool) : tool_(tool) {
+    if (tool_ != nullptr) tool_->BeginNestedAdmission();
+  }
+  ~NestedAdmission() { End(); }
+  NestedAdmission(const NestedAdmission&) = delete;
+  NestedAdmission& operator=(const NestedAdmission&) = delete;
+  void End() {
+    if (tool_ == nullptr) return;
+    tool_->EndNestedAdmission();
+    tool_ = nullptr;
+  }
+
+ private:
+  NestedTool* tool_;
+};
+
+// The structured `data` of a nested result for the tools of upstream's projectKnownData
+// allowlist (bash, read, task_query, task_output, task_stop). Any other tool gets {}.
+nlohmann::json NestedData(const std::string& tool_name, const ToolResult& output,
+                          const nlohmann::json& args) {
+  nlohmann::json data = nlohmann::json::object();
+  const std::string task_id = args.is_object() && args.contains("task_id") &&
+                                      args["task_id"].is_string()
+                                  ? args["task_id"].get<std::string>()
+                                  : std::string();
+  if (tool_name == "bash") {
+    // EXIT_<n> is set on every completed command (success and failure); BASH_TIMEOUT on a timeout.
+    const std::string& code = output.error_code;
+    if (code == "BASH_TIMEOUT") {
+      data["timedOut"] = true;
+    } else if (code.rfind("EXIT_", 0) == 0) {
+      const std::string digits = code.substr(5);
+      char* end = nullptr;
+      const long exit_code = std::strtol(digits.c_str(), &end, 10);
+      if (!digits.empty() && end == digits.c_str() + digits.size()) {
+        data["exitCode"] = exit_code;
+        data["timedOut"] = false;
+      }
+    }
+    if (!data.empty() && output.output_truncated) data["truncated"] = true;
+  } else if (tool_name == "read") {
+    const std::string path = args.is_object() && args.contains("path") && args["path"].is_string()
+                                 ? args["path"].get<std::string>()
+                                 : std::string();
+    if (!path.empty()) data["path"] = path;
+  } else if (tool_name == "task_query" || tool_name == "task_output" ||
+             tool_name == "task_stop") {
+    // Without a task_id (the task_query list) there is no single task to report.
+    if (task_id.empty()) return data;
+    const std::string status = TaskStatusOf(tool_name, task_id, output.text);
+    if (!status.empty()) data["status"] = status;
+    data["taskId"] = task_id;
+  }
+  return data;
 }
 
 }  // namespace
@@ -451,6 +536,8 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       return result;
     }
 
+    // Every run_code call of this reply shares one program clock (upstream keys it by the message).
+    const std::uint64_t reply_key = NextReplyKey();
     // PTC direct calls of this reply: run_code children the model called by name. The last one
     // carries the reminder that names all of them (upstream directPtcChildCallWiring).
     std::vector<std::string> direct_child_names;
@@ -537,6 +624,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       } else {
         auto* nested_tool = dynamic_cast<NestedTool*>(tool);
         if (nested_tool != nullptr) {
+          nested_tool->SetNestedToolReply(reply_key);
           nested_tool->SetNestedToolExecutor([&](const std::string& nested_name,
                                                   const nlohmann::json& nested_args) -> NestedCall {
             Tool* child = tools.Find(nested_name);
@@ -577,6 +665,9 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
             state->extension.definition = &child->Definition();
             state->extension.assistant_message = &message;
 
+            // The program clock stands still for the whole admission: child hooks, the permission
+            // gate and any approval it waits for (upstream pauseClockDuringAdmission).
+            NestedAdmission admission(nested_tool);
             bool child_blocked = false;
             if (options.extensions != nullptr) {
               const agent_extension::ToolDecision decision =
@@ -605,6 +696,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
             }
 
             NestedCall call;
+            call.tool_call_id = child_id;
             call.mode = child->Definition().execution_mode;
             if (child_blocked) {
               state->refused = true;
@@ -625,6 +717,10 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
               // The only part that may run off the host thread: the child and its own arguments.
               call.execute = [child, state] { return child->Execute(state->args); };
             }
+            // Admission ends before the deadline is read, so a bash timeout extends the clock from
+            // the time the child actually starts. A refused child never runs and extends nothing.
+            admission.End();
+            if (!state->refused) nested_tool->ExtendNestedDeadline(nested_name, state->args);
 
             call.complete = [&, state, child_id, nested_name](const ToolResult& output) {
               state->result.text = output.text;
@@ -652,11 +748,23 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
               }
               if (events.on_tool_end) events.on_tool_end(state->result);
               const bool failed = state->result.is_error;
+              // Structured data comes from the tool's own result. Bash keeps its exit status on a
+              // failed command; other tools have data only from a completed call. A hook that
+              // rewrote the text leaves no structured data (upstream projectDesktopPtcToolResult).
+              const bool rewritten = state->result.text != output.text;
+              nlohmann::json data = nlohmann::json::object();
+              if (!rewritten && (!failed || nested_name == "bash")) {
+                data = NestedData(nested_name, output, state->args);
+              }
               nlohmann::json projected{{"status", failed ? "failed" : "complete"},
                                        {"isError", failed},
                                        {"output", state->result.text},
-                                       {"data", nlohmann::json::object()},
                                        {"truncation", {{"truncated", "unknown"}}}};
+              if (data.dump().size() <= kNestedDataMaxBytes) {
+                projected["data"] = std::move(data);
+              } else {
+                projected["truncation"]["dataOmitted"] = true;
+              }
               if (failed) {
                 projected["error"] = {{"code", state->error_code},
                                       {"message", state->result.text},
@@ -677,6 +785,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
         if (nested_tool != nullptr) nested_tool->SetNestedToolExecutor({});
         tool_result.text = std::move(output.text);
         tool_result.is_error = output.is_error;
+        tool_result.media = std::move(output.media);
         terminate = output.terminate;
         tool_error_code = std::move(output.error_code);
       }
