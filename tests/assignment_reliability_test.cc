@@ -431,5 +431,125 @@ TEST_F(AssignmentReliabilityTest, C3_RunReleasedAfterItsFinalWriteFailedIsInterr
   EXPECT_NE(next.warnings()[0].find(id), std::string::npos) << next.warnings()[0];
 }
 
+constexpr const char* kInterruptedText =
+    "interrupted by restart: the task did not finish before the process stopped.";
+
+// Dispatches a task and moves it to running in a store, then drops the store: a process that
+// stopped while the task ran. Returns the assignment id.
+std::string StoppedWhileRunning(const fs::path& root, const std::string& goal) {
+  AssignmentStore before_stop(root);
+  AssignmentRecord record;
+  shared::Error error;
+  EXPECT_TRUE(before_stop.Dispatch(kParent, goal, {}, "", record, error)) << error.message;
+  AssignmentRecord running;
+  EXPECT_TRUE(before_stop.Transition(record.assignment_id, State::kRunning, running, error))
+      << error.message;
+  return record.assignment_id;
+}
+
+// N1 (notification): the queue lists the leftover it interrupted. Its assigner is then sent a
+// report of it as failed, and the report waits while the assigner is busy and goes out when the
+// assigner goes idle. This is the Queue and ReportService layer; the Server layer is covered in
+// assignment_driver_test.cc.
+TEST_F(AssignmentReliabilityTest, N1_InterruptedLeftoverIsReportedAsFailedWhenTheAssignerIsIdle) {
+  const std::string leftover = StoppedWhileRunning(root(), "interrupted goal");
+
+  AssignmentStore restarted(root());
+  AssignmentQueue queue(restarted, 1);
+  const std::vector<InterruptedAssignment> interrupted = queue.InterruptedOnStart();
+  ASSERT_EQ(interrupted.size(), 1u);
+  EXPECT_EQ(interrupted[0].assignment_id, leftover);
+  EXPECT_EQ(interrupted[0].assigner_session_id, kParent);
+
+  std::vector<std::string> delivered;
+  AssignmentReportService service(restarted, state_file(),
+                                  [&](const std::string& assigner, const std::string& text) {
+                                    EXPECT_EQ(assigner, kParent);
+                                    delivered.push_back(text);
+                                    return true;
+                                  });
+  service.SetCoordinatorBusy(kParent, true);
+  shared::Error error;
+  for (const InterruptedAssignment& item : interrupted) {
+    ASSERT_TRUE(service.OnAssignmentFinished(item.assignment_id, kInterruptedText, error))
+        << error.message;
+  }
+  EXPECT_TRUE(delivered.empty());
+  EXPECT_EQ(service.AwaitingCount(kParent), 1u);
+
+  service.SetCoordinatorBusy(kParent, false);
+  ASSERT_EQ(delivered.size(), 1u);
+  EXPECT_EQ(CountOf(delivered[0], "<task-report>"), 1u);
+  EXPECT_EQ(CountOf(delivered[0], "assignment_id: " + leftover), 1u);
+  EXPECT_EQ(CountOf(delivered[0], "state: failed"), 1u);
+  EXPECT_EQ(CountOf(delivered[0], "goal: interrupted goal"), 1u);
+  EXPECT_NE(delivered[0].find(kInterruptedText), std::string::npos) << delivered[0];
+  EXPECT_EQ(service.AwaitingCount(kParent), 0u);
+  EXPECT_TRUE(service.IsSettled(leftover));
+}
+
+// N2 (no repeat): the first restart lists the leftover and its report is not accepted, so it stays
+// awaiting on disk. Later restarts list nothing, a repeated notice adds no second report, and the
+// one report is delivered once, then never again.
+TEST_F(AssignmentReliabilityTest, N2_InterruptedLeftoverIsNotNotifiedAgainByLaterRestarts) {
+  const std::string leftover = StoppedWhileRunning(root(), "notified once");
+  bool accept = false;
+  std::vector<std::string> delivered;
+  const auto deliver = [&](const std::string&, const std::string& text) {
+    if (!accept) return false;
+    delivered.push_back(text);
+    return true;
+  };
+  shared::Error error;
+
+  {
+    // Restart 1: the leftover is listed and its report is added; the delivery is refused.
+    AssignmentStore first(root());
+    AssignmentQueue queue(first, 1);
+    ASSERT_EQ(queue.InterruptedOnStart().size(), 1u);
+    AssignmentReportService service(first, state_file(), deliver);
+    ASSERT_TRUE(service.OnAssignmentFinished(leftover, kInterruptedText, error)) << error.message;
+    EXPECT_EQ(service.AwaitingCount(kParent), 1u);
+  }
+
+  // Restart 2: the leftover is failed on disk now, so this queue lists nothing. The report is still
+  // awaiting, and a repeated notice adds no second entry.
+  AssignmentStore second(root());
+  AssignmentQueue queue(second, 1);
+  EXPECT_TRUE(queue.InterruptedOnStart().empty());
+  EXPECT_EQ(StateOf(second, leftover), State::kFailed);
+  AssignmentReportService service(second, state_file(), deliver);
+  EXPECT_EQ(service.AwaitingCount(kParent), 1u);
+  ASSERT_TRUE(service.OnAssignmentFinished(leftover, kInterruptedText, error)) << error.message;
+  EXPECT_EQ(service.AwaitingCount(kParent), 1u);
+  EXPECT_TRUE(delivered.empty());
+
+  // The delivery is accepted on the next Flush: exactly one delivery.
+  accept = true;
+  service.Flush();
+  ASSERT_EQ(delivered.size(), 1u);
+  EXPECT_EQ(CountOf(delivered[0], "assignment_id: " + leftover), 1u);
+  EXPECT_TRUE(service.IsSettled(leftover));
+
+  // Restart 3: nothing is listed, the settled report is not sent again, and the state file keeps
+  // one entry for the leftover.
+  AssignmentStore third(root());
+  AssignmentQueue next(third, 1);
+  EXPECT_TRUE(next.InterruptedOnStart().empty());
+  int calls_after_restart = 0;
+  AssignmentReportService restarted(third, state_file(), [&](const std::string&, const std::string&) {
+    ++calls_after_restart;
+    return true;
+  });
+  ASSERT_TRUE(restarted.OnAssignmentFinished(leftover, kInterruptedText, error)) << error.message;
+  restarted.Flush();
+  EXPECT_EQ(calls_after_restart, 0);
+  EXPECT_EQ(delivered.size(), 1u);
+  const nlohmann::json document = nlohmann::json::parse(ReadFile(state_file()));
+  ASSERT_EQ(document.at("reports").size(), 1u);
+  EXPECT_EQ(document.at("reports")[0].at("assignment_id").get<std::string>(), leftover);
+  EXPECT_TRUE(document.at("reports")[0].at("settled").get<bool>());
+}
+
 }  // namespace
 }  // namespace mcode::agent_modules::bunny

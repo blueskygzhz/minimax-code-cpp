@@ -374,6 +374,15 @@ if (!buildOk) {
     run.status === 0 ? 'tool dispatches through the same path as the RPC; no model parameter; task sessions do not get it; PTC keeps it top-level' : 'see the failing tests');
 }
 
+// S30: a coordinator dispatches assignments that run on subagentModel and report back (P18 closure).
+if (!buildOk) {
+  record('S30', 'coordinator dispatch on the execution model (P18)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentModel*');
+  record('S30', 'coordinator dispatch on the execution model (P18)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'assignment Turns use subagentModel; coordinator keeps its model; both tasks complete and report' : 'see the failing tests');
+}
+
 // Plan status: open items are reported, and fail only under --strict.
 const plan = readPlan();
 const open = plan.filter((item) => item.status !== 'aligned');

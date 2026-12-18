@@ -20,6 +20,7 @@
 
 #include "acp/json_rpc.h"
 #include "acp/server.h"
+#include "agent-modules/bunny/assignment_queue.h"
 #include "agent-modules/bunny/assignment_store.h"
 #include "config/config.h"
 #include "config/data_dir.h"
@@ -567,6 +568,46 @@ TEST_F(AssignmentDriverTest, ReportWaitsWhileTheAssignerTurnIsRunning) {
     ASSERT_TRUE(WaitUntil([&] { return Reports(parent).size() == 1; }))
         << "the report was not delivered when the coordinator Turn ended";
   }
+}
+
+// D (Server layer): a restart that finds a task still running reports it, as failed, to its
+// assigner, and a later restart over the same directory does not report it again. The leftover is
+// made by a store that moves the task to running and is then dropped, so no run of this process
+// holds it; no process is killed here (assignment_crash_test.cc does that at the queue layer).
+TEST_F(AssignmentDriverTest, RestartReportsALeftoverAsFailedToItsAssignerOnce) {
+  const std::string parent = CreateParentSession();
+  std::string leftover;
+  {
+    AssignmentStore before_stop(tmp_ / "data" / "bunny" / "assignments");
+    agent_modules::bunny::AssignmentRecord record;
+    shared::Error error;
+    ASSERT_TRUE(before_stop.Dispatch(parent, "stopped while running", {}, "", record, error))
+        << error.message;
+    leftover = record.assignment_id;
+    agent_modules::bunny::AssignmentRecord running;
+    ASSERT_TRUE(before_stop.Transition(leftover, AssignmentState::kRunning, running, error))
+        << error.message;
+  }
+
+  // The first restart: the assigner is idle, so the report is delivered while the Server starts.
+  { Server restarted(config_, *store_, Options()); }
+  const std::vector<std::string> reports = Reports(parent);
+  ASSERT_EQ(reports.size(), 1u);
+  EXPECT_NE(reports[0].find("assignment_id: " + leftover), std::string::npos) << reports[0];
+  EXPECT_NE(reports[0].find("state: failed"), std::string::npos) << reports[0];
+  EXPECT_NE(reports[0].find("interrupted by restart: the task did not finish before the process "
+                            "stopped."),
+            std::string::npos)
+      << reports[0];
+
+  const std::vector<AssignmentEvent> events = EventsOf(leftover);
+  ASSERT_FALSE(events.empty());
+  EXPECT_EQ(events.back().to_state, AssignmentState::kFailed);
+  EXPECT_EQ(events.back().state_reason, agent_modules::bunny::kInterruptedByRestart);
+
+  // The second restart: nothing is interrupted and nothing is reported again.
+  { Server again(config_, *store_, Options()); }
+  EXPECT_EQ(Reports(parent).size(), 1u);
 }
 
 }  // namespace

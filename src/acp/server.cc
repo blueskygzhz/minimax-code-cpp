@@ -6,6 +6,7 @@
 #include <ctime>
 #include <fstream>
 #include <iomanip>
+#include <iostream>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -297,6 +298,14 @@ bool ReadThreadGoalEnabled(const fs::path& data_dir) {
   return true;
 }
 
+namespace {
+
+// The final_text of the report of an assignment that a restart found running.
+constexpr const char* kInterruptedReportText =
+    "interrupted by restart: the task did not finish before the process stopped.";
+
+}  // namespace
+
 Server::Server(config::Config config, app::SessionStore& store, ServerOptions options)
     : config_(std::move(config)), store_(store), options_(std::move(options)) {
   const fs::path data_dir = store_.paths().root.parent_path();
@@ -314,6 +323,19 @@ Server::Server(config::Config config, app::SessionStore& store, ServerOptions op
       [this](const std::string& assigner_session_id, const std::string& combined_text) {
         return DeliverAssignmentReport(assigner_session_id, combined_text);
       });
+  // Each leftover the queue just moved to failed gets its state: failed report now, so its assigner
+  // hears of it at its next idle moment. Only this restart's leftovers are listed, and a report is
+  // kept once per assignment_id, so a later restart does not report the same task again.
+  for (const agent_modules::bunny::InterruptedAssignment& interrupted :
+       assignments_->InterruptedOnStart()) {
+    shared::Error report_failure;
+    if (!assignment_reports_->OnAssignmentFinished(interrupted.assignment_id,
+                                                   kInterruptedReportText, report_failure)) {
+      std::cerr << "warning: the interruption of assignment " << interrupted.assignment_id
+                << " could not be reported to " << interrupted.assigner_session_id << ": "
+                << report_failure.message << "\n";
+    }
+  }
 }
 
 Server::~Server() { JoinAssignmentRuns(); }
@@ -1702,10 +1724,27 @@ agent_modules::subagent::ChildOutcome Server::RunDelegatedTurn(
 void Server::ApplyChildModel(const agent_modules::subagent::ChildSpec& spec,
                              SessionState& child) {
   std::string parent_model;
+  bool parent_attached = false;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = sessions_.find(spec.parent_session_id);
-    if (it != sessions_.end()) parent_model = it->second->model;
+    if (it != sessions_.end()) {
+      parent_attached = true;
+      parent_model = it->second->model;
+    }
+  }
+  // An assigner this process has not attached (a queued task that starts after a restart) keeps
+  // its model on disk.
+  if (!parent_attached) {
+    protocol::SessionMetadata parent;
+    std::string error;
+    if (store_.Load(spec.parent_session_id, parent, error) && !parent.model.model_id.empty()) {
+      agent_runtime::ModelReference reference;
+      reference.provider_id = parent.model.provider_id;
+      reference.model_id = parent.model.model_id;
+      reference.variant = parent.model.variant;
+      parent_model = ReferenceText(reference);
+    }
   }
   // The parent Turn runs the Runtime default when the parent names no model.
   if (parent_model.empty()) parent_model = ReferenceText(DefaultReference(config_));
@@ -2127,6 +2166,10 @@ nlohmann::json Server::AssignmentList(const nlohmann::json& params) {
 
 namespace {
 
+// The role an assigned task's Turn runs as. A task is the execution layer, so the role is the one
+// config `subagentModel` applies to (ChooseChildModel); the task names no model of its own.
+constexpr const char* kAssignmentRole = "worker";
+
 // The prompt of an assignment's Turn: its goal, then the criteria for "done" when it has any.
 std::string AssignmentPrompt(const agent_modules::bunny::AssignmentRecord& record) {
   std::string prompt = record.goal;
@@ -2167,6 +2210,8 @@ void Server::RunAssignment(agent_modules::bunny::AssignmentRecord record) {
   spec.parent_session_id = record.assigner_session_id;
   spec.description = record.goal;
   spec.prompt = AssignmentPrompt(record);
+  // ApplyChildModel picks the Turn's model from this role: subagentModel, else the assigner's model.
+  spec.agent_name = kAssignmentRole;
 
   agent_modules::subagent::ChildOutcome outcome;
   try {

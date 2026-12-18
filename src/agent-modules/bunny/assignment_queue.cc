@@ -74,6 +74,7 @@ AssignmentQueue::AssignmentQueue(AssignmentStore& store, int max_active, StartFn
     shared::Error failure;
     if (store_.Transition(record.assignment_id, AssignmentState::kFailed, ended, failure,
                           kInterruptedByRestart)) {
+      interrupted_on_start_.push_back({record.assignment_id, record.assigner_session_id});
       warnings_.push_back("assignment " + record.assignment_id +
                           " was running when the process stopped; interrupted by restart: marked "
                           "failed and its slot released");
@@ -182,6 +183,11 @@ void AssignmentQueue::StartPending() {
 std::vector<std::string> AssignmentQueue::warnings() const {
   std::lock_guard<std::mutex> lock(mutex_);
   return warnings_;
+}
+
+std::vector<InterruptedAssignment> AssignmentQueue::InterruptedOnStart() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return interrupted_on_start_;
 }
 
 bool AssignmentQueue::TransitionLocked(const std::string& assignment_id, AssignmentState to,

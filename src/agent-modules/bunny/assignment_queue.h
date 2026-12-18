@@ -16,7 +16,8 @@
 //     what is on disk.
 //   - Restart: a running record that no run of this process holds is a leftover of a process that
 //     stopped; its run thread is gone. The constructor moves it to failed with state_reason
-//     "interrupted by restart", frees its slot and records a warning. Occupancy is then rebuilt from
+//     "interrupted by restart", frees its slot, records a warning and lists it in
+//     InterruptedOnStart() so the host can report it to its assigner. Occupancy is then rebuilt from
 //     the records. If more than N tasks are running, they keep running and a warning is recorded;
 //     nothing queued starts until fewer than N hold a slot.
 //   - Live runs: a task is held from the moment its running state is on disk (a start, or a
@@ -54,6 +55,12 @@ struct AssignmentView {
   AssignmentRecord record;
   // 1-based FIFO place while the task is queued (1 starts next); -1 when it is not queued.
   int queue_position = -1;
+};
+
+// A leftover that the constructor moved to failed (kInterruptedByRestart).
+struct InterruptedAssignment {
+  std::string assignment_id;
+  std::string assigner_session_id;
 };
 
 class AssignmentQueue {
@@ -114,6 +121,12 @@ class AssignmentQueue {
   // Problems found at construction and while starting tasks, one line each.
   std::vector<std::string> warnings() const;
 
+  // The leftovers this queue's constructor moved to failed, in creation order. Only those whose
+  // move was recorded are listed; a leftover that could not be marked failed keeps running and is
+  // not listed. Fixed at construction: a later queue lists only what its own construction moved, so
+  // a leftover that an earlier restart already moved is not listed again.
+  std::vector<InterruptedAssignment> InterruptedOnStart() const;
+
  private:
   // Transition's body. Requires mutex_.
   bool TransitionLocked(const std::string& assignment_id, AssignmentState to, AssignmentRecord& out,
@@ -127,6 +140,7 @@ class AssignmentQueue {
   const RetryPolicy retry_;
   mutable std::mutex mutex_;
   std::vector<std::string> warnings_;
+  std::vector<InterruptedAssignment> interrupted_on_start_;
 };
 
 }  // namespace mcode::agent_modules::bunny
