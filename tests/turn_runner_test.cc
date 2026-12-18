@@ -1,6 +1,8 @@
 #include <atomic>
 #include <deque>
+#include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -774,6 +776,184 @@ TEST(TurnFailureTest, ARestoreWithoutAReplacedFailureLeavesTheFailureAsItIs) {
   EXPECT_EQ(result.status, TurnStatus::kFailed);
   EXPECT_EQ(result.error.code, "LLM_UPSTREAM_ERROR");
   EXPECT_EQ(result.error.message, "bad gateway");
+}
+
+class SchemaRecordingTool : public Tool {
+ public:
+  SchemaRecordingTool() {
+    definition_.name = "weather__get_weather";
+    definition_.description = "weather";
+    definition_.schema = {{"type", "object"},
+                          {"properties",
+                           {{"city", {{"type", "string"}}}, {"days", {{"type", "integer"}}}}}};
+  }
+  const ToolDefinition& Definition() const override { return definition_; }
+  ToolResult Execute(const nlohmann::json& arguments) override {
+    received = arguments;
+    return {definition_.name, "sunny", false, false, {}};
+  }
+  nlohmann::json received;
+
+ private:
+  ToolDefinition definition_;
+};
+
+TEST(TurnRunnerTest, DirectCallOfHiddenPtcChildRepairsArgumentsAndGetsReminder) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"c1", "weather__get_weather", {{"city", "北京"}, {"days", "3"}}}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto tool = std::make_unique<SchemaRecordingTool>();
+  SchemaRecordingTool* recorded = tool.get();
+  tools.Add(std::move(tool));
+  TurnOptions options = Options();
+  options.ptc_hidden_tools = {"weather__get_weather"};
+  agent_runtime::Context context;
+  TurnResult result = RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(result.status, TurnStatus::kSucceeded);
+  EXPECT_EQ(recorded->received["days"], 3);
+  ASSERT_GE(context.messages.size(), 2u);
+  const auto& tool_message = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_EQ(tool_message.text,
+            "sunny\n" + RenderDirectCallReminder({"weather__get_weather"}));
+}
+
+TEST(TurnRunnerTest, DirectCallOutsidePtcLeavesArgumentsAndResultUntouched) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"c1", "weather__get_weather", {{"days", "3"}}}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto tool = std::make_unique<SchemaRecordingTool>();
+  SchemaRecordingTool* recorded = tool.get();
+  tools.Add(std::move(tool));
+  agent_runtime::Context context;
+  RunTurn(provider, Model(), context, tools, TurnEvents{}, Options());
+
+  EXPECT_EQ(recorded->received["days"], "3");
+  const auto& tool_message = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_EQ(tool_message.text, "sunny");
+}
+
+class CountingDeferredTool : public Tool {
+ public:
+  explicit CountingDeferredTool(std::string name) {
+    definition_.name = std::move(name);
+    definition_.description = "deferred";
+    definition_.schema = {{"type", "object"}};
+  }
+  const ToolDefinition& Definition() const override { return definition_; }
+  ToolResult Execute(const nlohmann::json&) override {
+    ++runs;
+    return {definition_.name, "ran", false, false, {}};
+  }
+  int runs = 0;
+
+ private:
+  ToolDefinition definition_;
+};
+
+class GatewayTool : public Tool {
+ public:
+  GatewayTool() {
+    definition_.name = "mcp_invoke";
+    definition_.description = "gateway";
+    definition_.schema = {{"type", "object"}};
+  }
+  const ToolDefinition& Definition() const override { return definition_; }
+  ToolResult Execute(const nlohmann::json&) override {
+    return {definition_.name, "not routed", true, false, "INVALID_ARGUMENT"};
+  }
+
+ private:
+  ToolDefinition definition_;
+};
+
+TEST(TurnRunnerTest, GatewayCallRunsTheTargetThroughTheAuthorizerUnderItsOwnName) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"g1", "mcp_invoke",
+                           {{"tool_name", "weather__get_weather"}, {"arguments", {{"city", "北京"}}}}}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto target = std::make_unique<CountingDeferredTool>("weather__get_weather");
+  CountingDeferredTool* counted = target.get();
+  tools.Add(std::move(target));
+  tools.Add(std::make_unique<GatewayTool>());
+  std::vector<std::string> authorized;
+  TurnOptions options = Options();
+  options.deferred_tools = {"weather__get_weather"};
+  options.resolve_gateway = [](const ToolCallBlock& call) -> std::optional<ToolCallBlock> {
+    if (call.name != "mcp_invoke") return std::nullopt;
+    return ToolCallBlock{call.id, "weather__get_weather", {{"city", "北京"}}};
+  };
+  options.authorize = [&](const ToolDefinition& definition, const nlohmann::json&,
+                          std::string& reason) {
+    authorized.push_back(definition.name);
+    reason = "denied by the test";
+    return false;
+  };
+  agent_runtime::Context context;
+  RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  // The permission gate judged the real target, not the gateway, and the denial stopped the run.
+  EXPECT_EQ(authorized, (std::vector<std::string>{"weather__get_weather"}));
+  EXPECT_EQ(counted->runs, 0);
+  const auto& result = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.text, "denied by the test");
+}
+
+TEST(TurnRunnerTest, GatewayCallRunsTheTargetWhenAllowed) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"g1", "mcp_invoke",
+                           {{"tool_name", "weather__get_weather"}, {"arguments", {{"city", "北京"}}}}}},
+            StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto target = std::make_unique<CountingDeferredTool>("weather__get_weather");
+  CountingDeferredTool* counted = target.get();
+  tools.Add(std::move(target));
+  tools.Add(std::make_unique<GatewayTool>());
+  TurnOptions options = Options();
+  options.deferred_tools = {"weather__get_weather"};
+  options.resolve_gateway = [](const ToolCallBlock& call) -> std::optional<ToolCallBlock> {
+    if (call.name != "mcp_invoke") return std::nullopt;
+    return ToolCallBlock{call.id, "weather__get_weather", {{"city", "北京"}}};
+  };
+  agent_runtime::Context context;
+  RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(counted->runs, 1);
+  const auto& result = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_FALSE(result.is_error);
+  EXPECT_EQ(result.text, "ran");
+}
+
+TEST(TurnRunnerTest, DirectCallOfADeferredToolIsRefusedAndNotRun) {
+  ScriptedProvider provider({
+      Reply({ToolCallBlock{"d1", "weather__get_weather", {{"city", "北京"}}}}, StopReason::kToolUse),
+      Reply({TextBlock{"done"}}, StopReason::kStop),
+  });
+  ToolRegistry tools;
+  auto target = std::make_unique<CountingDeferredTool>("weather__get_weather");
+  CountingDeferredTool* counted = target.get();
+  tools.Add(std::move(target));
+  TurnOptions options = Options();
+  options.deferred_tools = {"weather__get_weather"};
+  agent_runtime::Context context;
+  RunTurn(provider, Model(), context, tools, TurnEvents{}, options);
+
+  EXPECT_EQ(counted->runs, 0);
+  const auto& result = std::get<ToolResultMessage>(context.messages[1]);
+  EXPECT_TRUE(result.is_error);
+  EXPECT_NE(result.text.find("is deferred: find it with tool_search"), std::string::npos);
 }
 
 }  // namespace

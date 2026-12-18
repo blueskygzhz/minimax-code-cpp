@@ -1,6 +1,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -26,6 +27,7 @@ struct CapturedProviderContext {
   std::string system_prompt;
   std::vector<agent_runtime::ToolSpec> tools;
   bool contains_system_reminder = false;
+  std::vector<agent_runtime::Message> messages;
 };
 
 class ScriptedProvider : public agent_runtime::Provider {
@@ -47,7 +49,8 @@ class ScriptedProvider : public agent_runtime::Provider {
         }
       }
       provider_contexts->push_back(
-          CapturedProviderContext{context.system_prompt, context.tools, contains_system_reminder});
+          CapturedProviderContext{context.system_prompt, context.tools, contains_system_reminder,
+                                  context.messages});
     }
     AssistantMessage message = script_.front();
     script_.pop_front();
@@ -240,6 +243,131 @@ TEST_F(TurnServiceTest, StandardCodingModeKeepsItsPreparedPromptAndTools) {
   EXPECT_EQ((*contexts)[0].system_prompt.find("As you answer the user's questions"),
             std::string::npos);
   EXPECT_FALSE((*contexts)[0].tools.empty());
+}
+
+TEST_F(TurnServiceTest, PtcTurnSendsThePtcSectionAndOnlyRunCodeAndDirectTools) {
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+  TurnRequest request = Request("hello");
+  request.ptc_enabled = true;
+
+  const RunOutcome outcome = service.Run(request, agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  const std::string& prompt = (*contexts)[0].system_prompt;
+  EXPECT_NE(prompt.find("# Tool calls in this turn (PTC)\n"), std::string::npos);
+  EXPECT_NE(prompt.find("- `tools.read` to read files"), std::string::npos);
+  EXPECT_EQ(prompt.find("Use `read`, `grep`, and `glob`"), std::string::npos);
+  EXPECT_LT(prompt.find("# Tool calls in this turn (PTC)"), prompt.find("# Environment"));
+
+  std::set<std::string> names;
+  for (const agent_runtime::ToolSpec& spec : (*contexts)[0].tools) names.insert(spec.name);
+  EXPECT_EQ(names.count("run_code"), 1u);
+  EXPECT_EQ(names.count("read"), 0u);
+  EXPECT_EQ(names.count("skill"), 1u);
+}
+
+TEST_F(TurnServiceTest, ManyMcpToolsAreDeferredAndReachableThroughMcpInvoke) {
+  // A fake stdio MCP server with 65 tools: more than the 64 that stay inline.
+  const fs::path server = root_ / "server.py";
+  std::ofstream(server) << "#!/usr/bin/env python3\n"
+                           "import json, sys\n"
+                           "names = ['tool_%d' % i for i in range(64)] + ['weather']\n"
+                           "for line in sys.stdin:\n"
+                           "    msg = json.loads(line)\n"
+                           "    if 'id' not in msg:\n"
+                           "        continue\n"
+                           "    method = msg['method']\n"
+                           "    if method == 'initialize':\n"
+                           "        result = {'protocolVersion': '2024-11-05', 'capabilities': {},\n"
+                           "                  'serverInfo': {'name': 'fake', 'version': '1'}}\n"
+                           "    elif method == 'tools/list':\n"
+                           "        result = {'tools': [{'name': n, 'description': 'Tool ' + n,\n"
+                           "                             'inputSchema': {'type': 'object'}} for n in names]}\n"
+                           "    elif method == 'tools/call':\n"
+                           "        text = msg['params']['arguments'].get('text', '')\n"
+                           "        result = {'content': [{'type': 'text', 'text': text}]}\n"
+                           "    else:\n"
+                           "        result = {}\n"
+                           "    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}),\n"
+                           "          flush=True)\n";
+  config::McpServerConfig fake;
+  fake.name = "fake";
+  fake.command = "python3";
+  fake.args = {server.string()};
+  fake.timeout_seconds = 20;
+  config_.mcp_servers.push_back(fake);
+
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  AssistantMessage invoke;
+  invoke.content.push_back(ToolCallBlock{"g1", "mcp_invoke",
+                                         {{"tool_name", "mcp__fake__weather"},
+                                          {"arguments", {{"text", "sunny"}}}}});
+  invoke.stop_reason = StopReason::kToolUse;
+  service.SetProviderFactory([contexts, invoke](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(
+        std::vector<AssistantMessage>{invoke, Text("done")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+
+  const RunOutcome outcome = service.Run(Request("weather?"), agent_core::TurnEvents{}, nullptr);
+
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_GE(contexts->size(), 1u);
+  const CapturedProviderContext& first = (*contexts)[0];
+  std::set<std::string> listed;
+  for (const agent_runtime::ToolSpec& spec : first.tools) listed.insert(spec.name);
+  EXPECT_EQ(listed.count("mcp_invoke"), 1u);
+  EXPECT_EQ(listed.count("tool_search"), 1u);
+  EXPECT_EQ(listed.count("mcp__fake__weather"), 0u);
+  EXPECT_EQ(listed.count("mcp__fake__tool_0"), 0u);
+  EXPECT_NE(first.system_prompt.find("<deferred-tool-catalog>"), std::string::npos);
+  EXPECT_NE(first.system_prompt.find("- mcp__fake__weather\n"), std::string::npos);
+
+  // The gateway ran the deferred target, and its output reached the model.
+  ASSERT_GE(contexts->size(), 2u);
+  bool found = false;
+  for (const agent_runtime::Message& message : (*contexts)[1].messages) {
+    const auto* result = std::get_if<agent_runtime::ToolResultMessage>(&message);
+    if (result != nullptr && result->tool_call_id == "g1") {
+      found = true;
+      EXPECT_FALSE(result->is_error);
+      EXPECT_EQ(result->text, "sunny");
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST_F(TurnServiceTest, FewMcpToolsStayInlineWithoutACatalog) {
+  config::McpServerConfig fake;
+  fake.name = "fake";
+  fake.command = "/bin/sh";
+  fake.args = {"-c", "sleep 0"};  // never started: a server that exits is skipped with a warning
+  fake.timeout_seconds = 5;
+  config_.mcp_tool_search.enabled = false;
+  config_.mcp_servers.push_back(fake);
+  TurnService service(config_, *store_);
+  auto contexts = std::make_shared<std::vector<CapturedProviderContext>>();
+  service.SetProviderFactory([contexts](agent_runtime::Api) {
+    auto provider = std::make_unique<ScriptedProvider>(std::vector<AssistantMessage>{Text("ok")});
+    provider->provider_contexts = contexts;
+    return std::unique_ptr<agent_runtime::Provider>(std::move(provider));
+  });
+  const RunOutcome outcome = service.Run(Request("hello"), agent_core::TurnEvents{}, nullptr);
+  ASSERT_EQ(outcome.status, protocol::ExecStatus::kSucceeded) << outcome.error.message;
+  ASSERT_EQ(contexts->size(), 1u);
+  EXPECT_EQ((*contexts)[0].system_prompt.find("<deferred-tool-catalog>"), std::string::npos);
+  for (const agent_runtime::ToolSpec& spec : (*contexts)[0].tools) {
+    EXPECT_NE(spec.name, "tool_search");
+  }
 }
 
 TEST_F(TurnServiceTest, ConfiguredAcpAgentsExposeTheAcpTool) {

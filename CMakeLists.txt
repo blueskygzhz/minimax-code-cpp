@@ -94,6 +94,9 @@ add_library(mcode_core STATIC
   src/agent-tools/fs_util.cc
   src/agent-tools/permission.cc
   src/agent-tools/ptc_tool.cc
+  src/agent-tools/ptc_return_value.cc
+  src/agent-tools/ptc_scheduler.cc
+  src/agent-tools/tool_search.cc
   src/agent-tools/read_tool.cc
   src/agent-tools/search_tools.cc
   src/agent-tools/write_edit_tools.cc
@@ -148,6 +151,8 @@ add_library(mcode_core STATIC
   src/agent-modules/cron/registry.cc
   src/agent-modules/goal/goal.cc
   src/agent-modules/goal/store.cc
+  src/agent-modules/bunny/workline_store.cc
+  src/agent-modules/bunny/assignment_store.cc
   src/acp/json_rpc.cc
   src/acp/client.cc
   src/acp/protocol.cc
@@ -181,6 +186,9 @@ add_library(mcode_core STATIC
   src/agent-extension/miniapp.cc
   src/agent-extension/miniapp_diagnostics.cc
   src/local-runtime-v2/session_store.cc
+  src/local-runtime-v2/prefix_window.cc
+  src/local-runtime-v2/goal_turn.cc
+  src/local-runtime-v2/history_search.cc
   src/local-runtime-v2/turn_service.cc
   src/tui/cli/exec_command.cc
   src/tui/cli/program.cc

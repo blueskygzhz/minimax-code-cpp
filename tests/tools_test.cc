@@ -1,10 +1,15 @@
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <array>
+#include <functional>
 #include <fstream>
 #include <optional>
+#include <set>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -14,6 +19,8 @@
 #include "agent-tools/builtin_tools.h"
 #include "agent-tools/fs_util.h"
 #include "agent-tools/permission.h"
+#include "agent-core/system_prompt.h"
+#include "agent-tools/ptc_scheduler.h"
 #include "agent-tools/ptc_tool.h"
 #include "agent-modules/permission/rule_model.h"
 
@@ -636,13 +643,25 @@ TEST_F(ToolsTest, RunCodeWallClockFailureCarriesUpstreamMessageAndHint) {
   EXPECT_EQ(result.text.rfind("</ptc_error>"), result.text.size() - std::string("</ptc_error>").size());
 }
 
-TEST_F(ToolsTest, RunCodeOversizedReturnKeepsHeadWithUpstreamNotice) {
-  const std::string value(70000, 'a');
-  Write("ptc-large-worker.sh",
+// A worker whose completed message carries `value_json` as the program's return value.
+void WriteCompletedWorker(
+    const std::function<void(const std::string&, const std::string&)>& write,
+    const std::string& name, const std::string& value_json) {
+  write(name,
         "#!/bin/sh\n"
         "IFS= read -r start\n"
         "printf '%s\\n' '{\"type\":\"ready\"}'\n"
-        "printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"\\\"" + value + "\\\"\"}'\n");
+        "cat <<'PTC_EOF'\n"
+        "{\"type\":\"completed\",\"valueJson\":" +
+            json(value_json).dump() + "}\nPTC_EOF\n");
+}
+
+TEST_F(ToolsTest, RunCodeOversizedReturnIsCutStructurallyWithUpstreamNotice) {
+  const auto write_worker = [this](const std::string& name, const std::string& text) {
+    Write(name, text);
+  };
+  const json value = json::array({std::string(70000, 'a')});
+  WriteCompletedWorker(write_worker, "ptc-large-worker.sh", value.dump());
   ScopedEnv node("MINIMAX_NODE");
   ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
   node.Set("/bin/sh");
@@ -653,13 +672,75 @@ TEST_F(ToolsTest, RunCodeOversizedReturnKeepsHeadWithUpstreamNotice) {
   nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
 
   const agent_core::ToolResult result =
-      tool->Execute(json{{"code", "return 'big';"}, {"description", "large return"}});
+      tool->Execute(json{{"code", "return ['big'];"}, {"description", "large return"}});
   EXPECT_FALSE(result.is_error);
   EXPECT_LE(result.text.size(), 64u * 1024u);
   EXPECT_NE(result.text.find("[run_code result truncated: showing "), std::string::npos);
-  const std::string tail = "bytes. Return a smaller value or aggregate inside the code.]";
+  EXPECT_NE(result.text.find("Every key and the structure are kept. 1 long string keeps only its "
+                             "start and end, marked \"…[N chars cut]…\" (at $[*])."),
+            std::string::npos);
+  const std::string tail = "Return a smaller value or aggregate inside the code.]";
   ASSERT_GE(result.text.size(), tail.size());
   EXPECT_EQ(result.text.compare(result.text.size() - tail.size(), tail.size(), tail), 0);
+}
+
+TEST_F(ToolsTest, RunCodeOversizedReturnIsSavedWholeThroughTheArtifactWriter) {
+  const auto write_worker = [this](const std::string& name, const std::string& text) {
+    Write(name, text);
+  };
+  const json value = json{{"rows", json::array({std::string(70000, 'b')})}};
+  WriteCompletedWorker(write_worker, "ptc-spill-worker.sh", value.dump());
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-spill-worker.sh").string());
+  std::string saved_text;
+  int writes = 0;
+  auto tool = MakeRunCodeTool(root_, {"read"}, nullptr, nullptr,
+                              [&](const std::string& text) -> std::optional<std::string> {
+                                ++writes;
+                                saved_text = text;
+                                return std::string("file:/sessions/s1/tool-output/run.txt");
+                              });
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "return {};"}, {"description", "spill"}});
+  EXPECT_FALSE(result.is_error);
+  EXPECT_EQ(writes, 1);
+  // The artifact holds the whole value, indented as the read tool can page it.
+  EXPECT_EQ(saved_text, json::parse(value.dump()).dump(2));
+  EXPECT_NE(result.text.find("The full return value is saved as indented JSON at "
+                             "file:/sessions/s1/tool-output/run.txt; read it with the read tool "
+                             "and continue with offset, or return a smaller value.]"),
+            std::string::npos);
+}
+
+TEST_F(ToolsTest, RunCodeOversizedReturnReportsAFailedArtifactWrite) {
+  const auto write_worker = [this](const std::string& name, const std::string& text) {
+    Write(name, text);
+  };
+  const json value = json::array({std::string(70000, 'c')});
+  WriteCompletedWorker(write_worker, "ptc-spill-fail-worker.sh", value.dump());
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-spill-fail-worker.sh").string());
+  auto tool = MakeRunCodeTool(root_, {"read"}, nullptr, nullptr,
+                              [](const std::string&) -> std::optional<std::string> {
+                                return std::nullopt;
+                              });
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([](const std::string&, const json&) { return json::object(); });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "return ['c'];"}, {"description", "spill fails"}});
+  EXPECT_FALSE(result.is_error);
+  EXPECT_NE(result.text.find("could not be saved (write_failed) and is unavailable.]"),
+            std::string::npos);
 }
 
 // Runs the real worker under a Node.js >=16 binary. Set MCODE_PTC_E2E_NODE to that binary
@@ -790,6 +871,376 @@ TEST_F(ToolsTest, RunCodeHostBridgeAuthorizesOnlyCataloguedChildTools) {
   EXPECT_FALSE(allowed.is_error);
   EXPECT_EQ(allowed.text, dropped_note + console_prefix + "1");
   EXPECT_EQ(child_calls, 1);
+}
+
+class NamedTool : public agent_core::Tool {
+ public:
+  explicit NamedTool(const std::string& name) {
+    definition_.name = name;
+    definition_.description = name;
+    definition_.schema = {{"type", "object"}};
+  }
+  const agent_core::ToolDefinition& Definition() const override { return definition_; }
+  agent_core::ToolResult Execute(const json&) override { return {definition_.name, "ok", false, false, {}}; }
+
+ private:
+  agent_core::ToolDefinition definition_;
+};
+
+TEST_F(ToolsTest, PtcDirectToolsStayListedAndChildrenAreHidden) {
+  EXPECT_TRUE(IsPtcDirectOnlyToolName("skill"));
+  EXPECT_TRUE(IsPtcDirectOnlyToolName("task"));
+  EXPECT_TRUE(IsPtcDirectOnlyToolName("mavis"));
+  EXPECT_FALSE(IsPtcDirectOnlyToolName("read"));
+  EXPECT_FALSE(IsPtcDirectOnlyToolName("task_query"));
+
+  agent_core::ToolRegistry tools;
+  tools.Add(std::make_unique<NamedTool>("read"));
+  tools.Add(std::make_unique<NamedTool>("skill"));
+  HideChildToolsForPtc(tools);
+  tools.Add(MakeRunCodeTool(root_, {"read"}));
+
+  std::set<std::string> listed;
+  for (const agent_runtime::ToolSpec& spec : tools.Specs()) listed.insert(spec.name);
+  EXPECT_EQ(listed, (std::set<std::string>{"skill", "run_code"}));
+  // Hidden children stay callable by name: visibility filters the list, not the registry.
+  EXPECT_NE(tools.Find("read"), nullptr);
+}
+
+TEST_F(ToolsTest, DirectCallReminderMatchesUpstreamWording) {
+  EXPECT_EQ(agent_core::RenderDirectCallReminder({"bash"}),
+            "<system-reminder>\nDo not call bash directly in this turn. Call it inside run_code: "
+            "await tools.bash({ command: ... }). Put your next tool calls in one run_code "
+            "program.\n</system-reminder>");
+  EXPECT_EQ(agent_core::RenderDirectCallReminder({"read", "bash", "read"}),
+            "<system-reminder>\nDo not call bash and read directly in this turn. Call them inside "
+            "run_code: await tools[\"bash\"]({ ... }). Put your next tool calls in one run_code "
+            "program.\n</system-reminder>");
+  EXPECT_NE(agent_core::RenderDirectCallReminder({"a", "b", "c"})
+                .find("Do not call a, b and c directly in this turn. Call them inside run_code"),
+            std::string::npos);
+  EXPECT_TRUE(agent_core::RenderDirectCallReminder({}).empty());
+}
+
+TEST_F(ToolsTest, RepairsTopLevelArgumentsToTheirSchemaTypes) {
+  const json schema{{"type", "object"},
+                    {"properties",
+                     {{"days", {{"type", "integer"}}},
+                      {"ok", {{"type", "boolean"}}},
+                      {"ids", {{"type", "array"}}},
+                      {"ratio", {{"type", "number"}}},
+                      {"city", {{"type", "string"}}}}}};
+  const json input{{"days", "3"},
+                   {"ok", "false"},
+                   {"ids", {{"item", json::array({1, 2})}}},
+                   {"ratio", "0.5"},
+                   {"city", "3"},
+                   {"extra", "x"}};
+  EXPECT_EQ(agent_core::RepairToolArguments(schema, input),
+            (json{{"days", 3},
+                  {"ok", false},
+                  {"ids", json::array({1, 2})},
+                  {"ratio", 0.5},
+                  {"city", "3"},
+                  {"extra", "x"}}));
+  // A value that is not a whole number stays as the model sent it.
+  EXPECT_EQ(agent_core::RepairToolArguments(schema, json{{"days", "3.5"}})["days"], "3.5");
+}
+
+TEST_F(ToolsTest, PtcSectionNamesOnlyTheBuiltinChildrenOfThisTurn) {
+  const std::string all = agent_core::RenderPtcSection(
+      {"read", "write", "edit", "bash", "grep", "glob", "weather__get_weather"});
+  EXPECT_EQ(all.rfind("# Tool calls in this turn (PTC)\n", 0), 0u);
+  EXPECT_NE(all.find("- `tools.grep` for file-content search, not `grep` or `rg` in `tools.bash`."),
+            std::string::npos);
+  EXPECT_NE(all.find("- `tools.read` to read files, not `cat`, `head` or `sed -n` in `tools.bash`; "
+                     "`r.output` holds the file text.\n"),
+            std::string::npos);
+  EXPECT_NE(all.find("run_in_background: true"), std::string::npos);
+  EXPECT_NE(all.find("reads and searches run at the same time. Shell commands run one at a time"),
+            std::string::npos);
+  // The MCP child is in the run_code description, not in the built-in tool lines.
+  EXPECT_EQ(all.find("weather"), std::string::npos);
+  EXPECT_EQ(all.find("r.data.content"), std::string::npos);
+  EXPECT_EQ(all.back(), '.');
+
+  const std::string reads_only = agent_core::RenderPtcSection({"read", "weather__get_weather"});
+  EXPECT_NE(reads_only.find("- `tools.read` to read files; `r.output` holds the file text.\n"),
+            std::string::npos);
+  EXPECT_EQ(reads_only.find("tools.edit"), std::string::npos);
+  EXPECT_EQ(reads_only.find("tools.bash"), std::string::npos);
+  EXPECT_EQ(reads_only.find("run_in_background"), std::string::npos);
+  EXPECT_EQ(reads_only.find("Shell commands run one at a time"), std::string::npos);
+}
+
+TEST_F(ToolsTest, SystemPromptPlacesThePtcSectionAfterIdentityAndDropsFileToolNames) {
+  agent_core::SystemPromptOptions options;
+  options.workspace = root_;
+  options.data_dir = root_ / "data";
+  options.ptc_section = agent_core::RenderPtcSection({"read", "grep"});
+  const std::string prompt = agent_core::BuildSystemPrompt(options);
+  const std::size_t ptc = prompt.find("# Tool calls in this turn (PTC)");
+  const std::size_t environment = prompt.find("# Environment");
+  ASSERT_NE(ptc, std::string::npos);
+  ASSERT_NE(environment, std::string::npos);
+  EXPECT_LT(ptc, environment);
+  EXPECT_EQ(prompt.rfind("You are MiniMax Code", 0), 0u);
+  EXPECT_EQ(prompt.find("Use `read`, `grep`, and `glob`"), std::string::npos);
+}
+
+TEST_F(ToolsTest, SystemPromptWithoutPtcKeepsTheFileToolIdentity) {
+  agent_core::SystemPromptOptions options;
+  options.workspace = root_;
+  options.data_dir = root_ / "data";
+  const std::string prompt = agent_core::BuildSystemPrompt(options);
+  EXPECT_NE(prompt.find("Use `read`, `grep`, and `glob` to inspect the project"),
+            std::string::npos);
+  EXPECT_EQ(prompt.find("PTC"), std::string::npos);
+}
+
+// Helper for the concurrency tests: polls `done` until it holds or the timeout passes.
+bool WaitUntil(const std::function<bool()>& done, std::chrono::milliseconds timeout) {
+  const auto end = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < end) {
+    if (done()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return done();
+}
+
+// A worker that asks for `count` children at once, then waits for all of their results.
+void WriteBatchWorker(const std::function<void(const std::string&, const std::string&)>& write,
+                      const std::string& name, int count) {
+  std::string script =
+      "#!/bin/sh\n"
+      "IFS= read -r start\n"
+      "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+      "i=1; while [ $i -le " + std::to_string(count) + " ]; do\n"
+      "  printf '{\"type\":\"tool_call\",\"requestId\":\"ptc-%d\",\"name\":\"read\",\"argsJson\":\"{}\"}\\n' $i\n"
+      "  i=$((i+1)); done\n"
+      "i=1; while [ $i -le " + std::to_string(count) + " ]; do\n"
+      "  IFS= read -r reply; i=$((i+1)); done\n"
+      "printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"1\"}'\n";
+  write(name, script);
+}
+
+TEST_F(ToolsTest, RunCodeRunsParallelChildrenAtOnceUpToTheLimit) {
+  const auto write = [this](const std::string& n, const std::string& t) { Write(n, t); };
+  WriteBatchWorker(write, "ptc-batch-worker.sh", 20);
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-batch-worker.sh").string());
+  std::atomic<int> running{0};
+  std::atomic<int> most{0};
+  auto tool = MakeRunCodeTool(root_, {"read"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([&](const std::string&, const json&) {
+    agent_core::NestedCall call;
+    call.mode = agent_core::ToolExecutionMode::kParallel;
+    call.execute = [&]() {
+      const int now = ++running;
+      int seen = most.load();
+      while (now > seen && !most.compare_exchange_weak(seen, now)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      --running;
+      return agent_core::ToolResult{"read", "ok", false, false, {}};
+    };
+    call.complete = [](const agent_core::ToolResult& result) {
+      return json{{"status", "complete"}, {"isError", false}, {"output", result.text}};
+    };
+    return call;
+  });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "await Promise.all(...)"}, {"description", "twenty reads"}});
+  EXPECT_FALSE(result.is_error) << result.text;
+  // Twenty parallel children overlap, and no more than the limit of 16 run at once.
+  EXPECT_EQ(most.load(), 16);
+}
+
+TEST_F(ToolsTest, RunCodeRunsSequentialChildrenAlone) {
+  const auto write = [this](const std::string& n, const std::string& t) { Write(n, t); };
+  WriteBatchWorker(write, "ptc-seq-worker.sh", 4);
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-seq-worker.sh").string());
+  std::atomic<int> running{0};
+  std::atomic<int> most{0};
+  auto tool = MakeRunCodeTool(root_, {"read"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([&](const std::string&, const json&) {
+    agent_core::NestedCall call;
+    call.mode = agent_core::ToolExecutionMode::kSequential;
+    call.execute = [&]() {
+      const int now = ++running;
+      int seen = most.load();
+      while (now > seen && !most.compare_exchange_weak(seen, now)) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      --running;
+      return agent_core::ToolResult{"read", "ok", false, false, {}};
+    };
+    call.complete = [](const agent_core::ToolResult& result) {
+      return json{{"status", "complete"}, {"isError", false}, {"output", result.text}};
+    };
+    return call;
+  });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "await Promise.all(...)"}, {"description", "four writes"}});
+  EXPECT_FALSE(result.is_error) << result.text;
+  EXPECT_EQ(most.load(), 1);
+}
+
+TEST_F(ToolsTest, RunCodeCancelStopsAnInFlightBashCommand) {
+  Write("ptc-cancel-bash-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-1\",\"name\":\"bash\",\"argsJson\":\"{}\"}'\n"
+        "IFS= read -r reply\n"
+        "printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"1\"}'\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-cancel-bash-worker.sh").string());
+  std::atomic<bool> cancel{false};
+  auto bash = MakeBashTool(root_, nullptr, "", &cancel);
+  agent_core::Tool* bash_tool = bash.get();
+  auto tool = MakeRunCodeTool(root_, {"bash"}, &cancel);
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([&](const std::string&, const json&) {
+    agent_core::NestedCall call;
+    call.mode = agent_core::ToolExecutionMode::kSequential;
+    call.execute = [bash_tool] { return bash_tool->Execute(json{{"command", "sleep 30"}}); };
+    call.complete = [](const agent_core::ToolResult& result) {
+      return json{{"status", "failed"}, {"isError", true}, {"output", result.text}};
+    };
+    return call;
+  });
+
+  std::thread canceller([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    cancel.store(true);
+  });
+  const auto started = std::chrono::steady_clock::now();
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "await tools.bash({command: 'sleep 30'})"}, {"description", "cancel"}});
+  canceller.join();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started);
+  EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.error_code, "cancelled");
+  // The 30 second command stopped at the cancel, not at its own timeout.
+  EXPECT_LT(elapsed.count(), 10000);
+}
+
+TEST_F(ToolsTest, RunCodeReportsIncompleteWhenTheProgramEndsBeforeAChildSettles) {
+  Write("ptc-incomplete-worker.sh",
+        "#!/bin/sh\n"
+        "IFS= read -r start\n"
+        "printf '%s\\n' '{\"type\":\"ready\"}'\n"
+        "printf '%s\\n' '{\"type\":\"tool_call\",\"requestId\":\"ptc-1\",\"name\":\"read\",\"argsJson\":\"{}\"}'\n"
+        "printf '%s\\n' '{\"type\":\"completed\",\"valueJson\":\"1\"}'\n");
+  ScopedEnv node("MINIMAX_NODE");
+  ScopedEnv script("MINIMAX_PTC_WORKER_SCRIPT");
+  node.Set("/bin/sh");
+  script.Set((root_ / "ptc-incomplete-worker.sh").string());
+  std::atomic<bool> child_finished{false};
+  auto tool = MakeRunCodeTool(root_, {"read"});
+  auto* nested = dynamic_cast<agent_core::NestedTool*>(tool.get());
+  ASSERT_NE(nested, nullptr);
+  nested->SetNestedToolExecutor([&](const std::string&, const json&) {
+    agent_core::NestedCall call;
+    call.mode = agent_core::ToolExecutionMode::kParallel;
+    call.execute = [&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      child_finished.store(true);
+      return agent_core::ToolResult{"read", "late", false, false, {}};
+    };
+    call.complete = [](const agent_core::ToolResult& result) {
+      return json{{"status", "complete"}, {"isError", false}, {"output", result.text}};
+    };
+    return call;
+  });
+
+  const agent_core::ToolResult result =
+      tool->Execute(json{{"code", "tools.read({path:'a'})"}, {"description", "not awaited"}});
+  // The child still runs to its end, and the result says the program did not wait for it.
+  EXPECT_TRUE(child_finished.load());
+  EXPECT_TRUE(result.is_error);
+  EXPECT_EQ(result.error_code, "PTC_INCOMPLETE");
+  EXPECT_NE(result.text.find("<ptc_error code=\"PTC_INCOMPLETE\">run_code returned before every "
+                             "child call settled."),
+            std::string::npos);
+}
+
+TEST(SubcallSchedulerTest, ASequentialJobAtTheHeadHoldsBackWhatIsQueuedBehindIt) {
+  SubcallScheduler scheduler(2);
+  std::array<std::atomic<bool>, 3> open{};
+  for (auto& gate : open) gate.store(false);
+  std::mutex mutex;
+  std::vector<int> order;
+  const auto job = [&](int id) {
+    return [&, id] {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        order.push_back(id);
+      }
+      while (!open[static_cast<std::size_t>(id)].load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    };
+  };
+  const auto started = [&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    return order.size();
+  };
+
+  scheduler.Submit(agent_core::ToolExecutionMode::kParallel, job(0));
+  scheduler.Submit(agent_core::ToolExecutionMode::kSequential, job(1));
+  scheduler.Submit(agent_core::ToolExecutionMode::kParallel, job(2));
+  ASSERT_TRUE(WaitUntil([&] { return started() == 1; }, std::chrono::milliseconds(2000)));
+  // Job 1 is sequential: it waits for job 0; job 2 waits behind job 1.
+  EXPECT_EQ(scheduler.active(), 1u);
+  EXPECT_EQ(scheduler.queued(), 2u);
+
+  open[0].store(true);
+  scheduler.Finished(agent_core::ToolExecutionMode::kParallel);
+  ASSERT_TRUE(WaitUntil([&] { return started() == 2; }, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(scheduler.queued(), 1u);
+
+  open[1].store(true);
+  scheduler.Finished(agent_core::ToolExecutionMode::kSequential);
+  ASSERT_TRUE(WaitUntil([&] { return started() == 3; }, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(order, (std::vector<int>{0, 1, 2}));
+
+  open[2].store(true);
+  scheduler.Finished(agent_core::ToolExecutionMode::kParallel);
+  EXPECT_EQ(scheduler.Drop(), 0u);
+}
+
+TEST(SubcallSchedulerTest, DropRemovesOnlyJobsThatHaveNotStarted) {
+  SubcallScheduler scheduler(1);
+  std::atomic<bool> open{false};
+  std::atomic<int> ran{0};
+  const auto job = [&] {
+    ++ran;
+    while (!open.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  };
+  scheduler.Submit(agent_core::ToolExecutionMode::kParallel, job);
+  scheduler.Submit(agent_core::ToolExecutionMode::kParallel, job);
+  scheduler.Submit(agent_core::ToolExecutionMode::kParallel, job);
+  ASSERT_TRUE(WaitUntil([&] { return ran.load() == 1; }, std::chrono::milliseconds(2000)));
+  EXPECT_EQ(scheduler.Drop(), 2u);
+  open.store(true);
+  scheduler.Finished(agent_core::ToolExecutionMode::kParallel);
 }
 
 }  // namespace

@@ -19,6 +19,8 @@
 #include "agent-runtime/model_resolver.h"
 #include "agent-runtime/provider.h"
 #include "config/config.h"
+#include "local-runtime-v2/goal_turn.h"
+#include "local-runtime-v2/prefix_window.h"
 #include "local-runtime-v2/session_store.h"
 #include "protocol/local.h"
 #include "shared/error.h"
@@ -82,6 +84,11 @@ struct TurnRequest {
   // Hosts that own a delegation runtime project the `task` tool from it: a model
   // can then spawn a child Agent whose Turn this service runs.
   agent_modules::subagent::DelegationRuntime* subagent = nullptr;
+  // The threadGoal switch of config.yaml. On, the goal tools are offered even to a Session without
+  // a goal; off, the Session's own goal (if any) still applies. See local-runtime-v2/goal_turn.h.
+  bool thread_goal = false;
+  // Turns one Run may start for its goal, the first included (goal_turn::kDefaultTurnLimit).
+  int goal_turn_limit = goal_turn::kDefaultTurnLimit;
 };
 
 struct RunOutcome {
@@ -96,6 +103,8 @@ struct RunOutcome {
   std::int64_t duration_ms = 0;
   bool resumed = false;
   std::string model_reference;
+  // The Session's goal when the goal machinery was in effect and the Session has a goal.
+  std::optional<goal_turn::GoalRun> goal;
 };
 
 class TurnService {
@@ -139,6 +148,8 @@ class TurnService {
   std::shared_ptr<agent_modules::segment_compaction::SegmentCompactionCoordinator> segment_;
   std::shared_ptr<const SegmentSinks> segment_sinks_ =
       std::make_shared<const SegmentSinks>();
+  // Prefix windows of the Sessions of this process (P15); reset by a committed compaction.
+  PrefixWindowRegistry prefix_windows_;
 };
 
 }  // namespace mcode::app

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <set>
 #include <thread>
 
 #include "agent-core/system_prompt.h"
@@ -23,9 +24,11 @@
 #include "shared/jsonl.h"
 #include "agent-tools/builtin_tools.h"
 #include "agent-tools/ptc_tool.h"
+#include "agent-tools/tool_search.h"
 #include "agent-modules/context-manager/compaction.h"
 #include "agent-modules/segment-compaction/coordinator.h"
 #include "agent-modules/context-manager/manager.h"
+#include "local-runtime-v2/history_search.h"
 #include "agent-modules/context-manager/provider_budget.h"
 #include "agent-modules/context-manager/summarizer.h"
 #include "agent-modules/acp-tool/acp_tool.h"
@@ -115,6 +118,31 @@ protocol::ExecStatus StatusFor(const ac::TurnResult& turn) {
       break;
   }
   return protocol::ExecStatus::kFailed;
+}
+
+// The prefix window's fingerprint (upstream toolSearchWindowFingerprint): the options that shape
+// the frozen declarations and system prompt. A change of any of them starts a new window.
+std::string PrefixWindowFingerprint(const TurnRequest& request, const std::string& model_reference,
+                                    bool ptc_enabled, bool plan,
+                                    const agent_tools::ToolSearchSettings& search) {
+  nlohmann::json threshold = nullptr;
+  if (search.threshold_pct) threshold = *search.threshold_pct;
+  nlohmann::json system_prompt = nullptr;
+  if (request.system_prompt) system_prompt = *request.system_prompt;
+  const nlohmann::json fingerprint = {
+      {"model", model_reference},
+      {"prompt_mode", protocol::PromptModeName(request.prompt_mode)},
+      {"ptc", ptc_enabled},
+      {"plan", plan},
+      {"system_prompt", system_prompt},
+      {"append_system_prompt", request.append_system_prompt},
+      {"mcp_tool_search",
+       {{"enabled", search.enabled},
+        {"threshold_pct", threshold},
+        {"min_defer_count", search.min_defer_count},
+        {"top_k_default", search.top_k_default},
+        {"top_k_max", search.top_k_max}}}};
+  return fingerprint.dump();
 }
 
 }  // namespace
@@ -253,7 +281,8 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
                                        "cannot create the model provider.", false}));
   }
   ac::ToolRegistry tools;
-  agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id);
+  agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id,
+                                cancel);
 
   ar::Context context;
   error.clear();
@@ -309,6 +338,7 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
                            shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE", error,
                                          false}));
     }
+    prefix_windows_.Reset(session.session_id);
     outcome.status = protocol::ExecStatus::kSucceeded;
     return finish(outcome);
   }
@@ -345,6 +375,7 @@ RunOutcome TurnService::RunSessionCommand(const TurnRequest& request, const ac::
                          shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE", error,
                                        false}));
   }
+  prefix_windows_.Reset(session.session_id);
   const SessionPaths paths = store_.PathsFor(session);
   session_report::LlmCallReportStore reports(paths.dir, paths.dir / "snapshots",
                                              paths.dir / "compactions");
@@ -479,7 +510,6 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   prompt_options.model_reference = outcome.model_reference;
   prompt_options.replace = request.system_prompt;
   prompt_options.append = request.append_system_prompt;
-  context.system_prompt = ac::BuildSystemPrompt(prompt_options);
 
   context.messages.push_back(ar::UserMessage{request.prompt, ar::NowMillis()});
   const std::size_t initial_messages = context.messages.size() - 1;
@@ -507,7 +537,17 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
         std::make_unique<agent_modules::acp_tool::AcpRuntime>(std::move(agents));
   }
   ac::ToolRegistry tools;
-  agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id);
+  agent_tools::AddBuiltinTools(tools, request.workspace, background_.get(), session.session_id,
+                                cancel);
+  // Thread Goal (goal_turn.h): the goal tools are offered while the threadGoal switch is on or the
+  // Session has a goal. They are direct tools, so no PTC child catalog lists them.
+  goal_turn::SessionGoal goal(store_.paths().root.parent_path(), session.session_id,
+                              request.thread_goal, request.goal_turn_limit);
+  goal.AddTools(tools);
+  // history_search (history_search.h): declared only while the Session has an archived pre-image.
+  // A compaction commits its archive with the ledger, so the Turn after it sees the tool.
+  const bool has_archive = store_.HasArchive(session);
+  if (has_archive) tools.Add(MakeHistorySearchTool(store_, session));
   if (acp_runtime != nullptr) {
     tools.Add(agent_modules::acp_tool::MakeAcpTool(acp_runtime.get(), request.workspace.string(),
                                                    cancel));
@@ -855,7 +895,57 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   for (std::unique_ptr<agent_core::Tool>& tool : extensions.Tools(turn_ctx)) {
     tools.Add(std::move(tool));
   }
+  // Tool Search (P14) and the prefix window (P15): MCP tools whose definitions would crowd the
+  // request are deferred. The first Turn of a Session's window freezes which are declared inline
+  // and which the catalog lists; the later Turns of the window declare the same (see
+  // prefix_window.h). A PTC Turn keeps the full list (run_code children) and no window, so it
+  // ends the Session's window.
+  std::vector<agent_core::Tool*> deferred_tools;
+  std::optional<PrefixWindow> frozen;
+  bool window_started = false;
+  std::string window_notice;
+  if (ptc_enabled) {
+    if (!IsLightweightRootSession(session)) prefix_windows_.Reset(session.session_id);
+  } else if (!IsLightweightRootSession(session)) {
+    std::vector<agent_core::Tool*> mcp_candidates;
+    for (agent_core::Tool* tool : tools.All()) {
+      if (dynamic_cast<mcp::ServerTool*>(tool) != nullptr) mcp_candidates.push_back(tool);
+    }
+    std::vector<const agent_core::Tool*> candidates(mcp_candidates.begin(), mcp_candidates.end());
+    agent_tools::ToolSearchSettings search;
+    search.enabled = config_.mcp_tool_search.enabled;
+    search.threshold_pct = config_.mcp_tool_search.threshold_pct;
+    search.min_defer_count = config_.mcp_tool_search.min_defer_count;
+    search.top_k_default = config_.mcp_tool_search.top_k_default;
+    search.top_k_max = config_.mcp_tool_search.top_k_max;
+    const std::string fingerprint = PrefixWindowFingerprint(
+        request, outcome.model_reference, ptc_enabled, turn_ctx.plan, search);
+    frozen = prefix_windows_.Find(session.session_id);
+    if (!frozen || frozen->fingerprint != fingerprint ||
+        !CanContinuePrefixWindow(*frozen, mcp_candidates)) {
+      const bool defer = agent_tools::ShouldDeferMcpTools(candidates, model.context_window, search);
+      frozen = StartPrefixWindow(fingerprint, mcp_candidates, defer,
+                                 defer ? agent_tools::RenderDeferredToolCatalog(candidates)
+                                       : std::string());
+      window_started = true;
+    }
+    const WindowDeclaration declaration = DeclarePrefixWindowTools(*frozen, mcp_candidates, tools);
+    deferred_tools = declaration.gateway_targets;
+    window_notice = declaration.notice;
+    if (frozen->gateways) {
+      tools.Add(agent_tools::MakeToolSearchTool(declaration.searchable, search));
+      tools.Add(agent_tools::MakeMcpInvokeTool(declaration.gateway_targets));
+    }
+    // Listed by name, so a placeholder for a removed tool keeps the place the frozen list gave it.
+    tools.SortByName();
+    prompt_options.additional_context = frozen->catalog;
+  }
+
   std::optional<std::int64_t> ptc_turn_deadline_ms;
+  // run_code children the model cannot see; a direct call of one still runs (upstream
+  // directPtcChildCallWiring) and gets the reminder. Direct tools (skill, task, ...) stay listed.
+  std::set<std::string> ptc_hidden_children;
+  std::string ptc_prompt_section;
   if (ptc_enabled && !IsLightweightRootSession(session)) {
     std::vector<std::string> child_names;
     for (agent_core::Tool* tool : tools.All()) {
@@ -865,10 +955,31 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
         child_names.push_back(tool->Definition().name);
       }
     }
-    tools.SetAllModelVisibility(false);
+    for (const std::string& name : child_names) {
+      if (!agent_tools::IsPtcDirectOnlyToolName(name)) ptc_hidden_children.insert(name);
+    }
+    agent_tools::HideChildToolsForPtc(tools);
+    ptc_prompt_section = ac::RenderPtcSection(child_names);
+    // A return value cut for the outer result is saved whole in the same reports directory as
+    // other tool outputs (upstream writeReturnArtifact), so the model can read the rest.
+    const agent_tools::ReturnArtifactWriter run_code_artifact =
+        [write_artifact](const std::string& text) -> std::optional<std::string> {
+      agent_extension::ToolOutputArtifactInput input;
+      input.tool_call_id = shared::NewUuid();
+      input.tool_name = "run_code";
+      input.text = text;
+      input.original_bytes = static_cast<std::int64_t>(text.size());
+      const std::optional<agent_extension::ToolOutputArtifact> artifact = write_artifact(input);
+      if (!artifact) return std::nullopt;
+      return artifact->reference;
+    };
     tools.Add(agent_tools::MakeRunCodeTool(request.workspace, std::move(child_names), cancel,
-                                           &ptc_turn_deadline_ms));
+                                           &ptc_turn_deadline_ms, run_code_artifact));
   }
+  // Built once the Turn's tools are known: the PTC section names this Turn's built-in children.
+  prompt_options.ptc_section = ptc_prompt_section;
+  prompt_options.history_search = has_archive;
+  context.system_prompt = ac::BuildSystemPrompt(prompt_options);
 
   // Assembly: system-prompt contributions append to the identity prompt, and
   // each reminder provider adds one `<system-reminder>` block ahead of the prompt.
@@ -877,6 +988,15 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   if (!extension_prompt.empty()) {
     context.system_prompt += (context.system_prompt.empty() ? "" : "\n\n") + extension_prompt;
   }
+  if (frozen) {
+    // The system prompt is frozen with the window: its first Turn sets it, later Turns send it.
+    if (window_started) {
+      frozen->system_prompt = context.system_prompt;
+    } else {
+      context.system_prompt = frozen->system_prompt;
+    }
+    prefix_windows_.Store(session.session_id, *frozen);
+  }
   if (!lightweight_root) {
     std::size_t prompt_index = context.messages.size() - 1;
     for (const agent_extension::Reminder& reminder : extensions.Reminders(turn_ctx)) {
@@ -884,6 +1004,11 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
                               ar::UserMessage{reminder.content, ar::NowMillis()});
       ++prompt_index;
     }
+  }
+  if (!window_notice.empty()) {
+    // Appended after this Turn's prompt and kept out of the persisted history like the reminders.
+    // It states the complete deviation of this Turn, so no earlier notice is needed.
+    context.messages.push_back(ar::UserMessage{window_notice, ar::NowMillis()});
   }
 
   ac::TurnOptions turn_options;
@@ -902,6 +1027,21 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   };
   turn_options.turn_id = outcome.ids.turn_id;
   turn_options.take_steering = request.take_steering;
+  turn_options.ptc_hidden_tools = ptc_hidden_children;
+  for (agent_core::Tool* tool : deferred_tools) {
+    turn_options.deferred_tools.insert(tool->Definition().name);
+  }
+  if (!deferred_tools.empty()) {
+    turn_options.resolve_gateway = [deferred_tools](const agent_runtime::ToolCallBlock& call)
+        -> std::optional<agent_runtime::ToolCallBlock> {
+      if (call.name != "mcp_invoke") return std::nullopt;
+      std::string error;
+      const std::optional<agent_tools::McpInvokeTarget> target =
+          agent_tools::ResolveMcpInvoke(call.arguments, deferred_tools, error);
+      if (!target) return std::nullopt;
+      return agent_runtime::ToolCallBlock{call.id, target->name, target->arguments};
+    };
+  }
   // run_code admission is covered by PTC's policy; the host gate still authorizes
   // each child tool through the ordinary lifecycle callback.
   if (request.authorize) {
@@ -923,6 +1063,31 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   const ac::ToolRegistry& turn_tools = lightweight_root ? no_tools : tools;
   ac::TurnResult turn =
       ac::RunTurn(*provider, model, context, turn_tools, events, turn_options);
+  // Thread Goal continuation (upstream continuation.ts): every Turn settles its tokens to the
+  // Session's goal, and an active goal starts another Turn of this Run with the same Session and
+  // history, until the goal stops or the Run reaches its Turn limit. The hidden continuation
+  // message stays in the history like upstream's internal-context steering.
+  std::optional<goal_turn::GoalRun> goal_run;
+  if (goal.enabled() && !lightweight_root) {
+    goal_turn::GoalRun run;
+    ac::TurnResult last = turn;
+    int turns = 1;
+    while (goal.Settle(last, turns, run)) {
+      if (!last.final_text.empty()) {
+        store_.AppendDisplay(session, "assistant", last.final_text, error);
+      }
+      context.messages.push_back(
+          ar::UserMessage{goal_turn::ContinuationMessage(run.objective), ar::NowMillis()});
+      last = ac::RunTurn(*provider, model, context, turn_tools, events, turn_options);
+      ++turns;
+      turn = goal_turn::Combine(turn, last);
+    }
+    if (!run.goal_id.empty()) {
+      goal_run = run;
+      const std::string notice = goal_turn::StopNotice(run, goal.turn_limit());
+      if (!notice.empty() && events.on_warning) events.on_warning(notice);
+    }
+  }
   // The Turn ended: the segment profile looks at the history it left (spec 11.1).
   if (segment_ && segment_route) {
     agent_modules::segment_compaction::SegmentCall ended;
@@ -950,6 +1115,8 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
                            shared::Error{shared::ErrorCategory::kInternal, "SESSION_WRITE",
                                          error, false}));
     }
+    // A committed compaction ends the window: the next Turn freezes a new one.
+    prefix_windows_.Reset(session.session_id);
     FreezeCompactionReport(reports, session.session_id, replacements.back().replacement_id,
                            events.on_warning);
   } else {
@@ -968,6 +1135,20 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   }
   if (!turn.final_text.empty()) {
     store_.AppendDisplay(session, "assistant", turn.final_text, error);
+  }
+
+  // The Turn's usage, by the role of its Session: a delegated child is the worker, any other
+  // Session the coordinator (upstream token accounting per Session). Best-effort, like the
+  // other observation writes: a failed append must not fail a Turn that already ran.
+  {
+    TurnUsageRecord usage_record;
+    usage_record.turn_id = outcome.ids.turn_id;
+    usage_record.role =
+        session.kind == protocol::SessionKind::kTask ? "worker" : "coordinator";
+    usage_record.model = outcome.model_reference;
+    usage_record.usage = turn.usage;
+    std::string usage_error;
+    store_.AppendUsage(session, usage_record, usage_error);
   }
 
   session.updated_at_ms = ar::NowMillis();
@@ -1002,6 +1183,7 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
   outcome.steps = turn.steps;
   outcome.retries = turn.retries;
   outcome.error = turn.error;
+  outcome.goal = goal_run;
   return finish(outcome);
 }
 

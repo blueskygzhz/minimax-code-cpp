@@ -1,6 +1,8 @@
 #include "agent-core/turn_runner.h"
 
 #include <algorithm>
+#include <deque>
+#include <set>
 #include <cctype>
 #include <chrono>
 #include <optional>
@@ -428,12 +430,37 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
 
     result.final_text = ar::TextOf(message);
     std::vector<const ar::ToolCallBlock*> calls = ar::ToolCalls(message);
+    // Tool Search gateway: an `mcp_invoke` call whose target resolves runs as that target, so the
+    // permission gate and the hooks see the real tool and its arguments. Storage is stable: the
+    // deque never moves its elements.
+    std::deque<ar::ToolCallBlock> gateway_targets;
+    std::set<const ar::ToolCallBlock*> gateway_calls;
+    if (options.resolve_gateway) {
+      for (const ar::ToolCallBlock*& call : calls) {
+        std::optional<ar::ToolCallBlock> target = options.resolve_gateway(*call);
+        if (!target) continue;
+        target->id = call->id;
+        gateway_targets.push_back(std::move(*target));
+        call = &gateway_targets.back();
+        gateway_calls.insert(call);
+      }
+    }
     if (calls.empty()) {
       result.stop_reason = message.stop_reason;
       result.status = TurnStatus::kSucceeded;
       return result;
     }
 
+    // PTC direct calls of this reply: run_code children the model called by name. The last one
+    // carries the reminder that names all of them (upstream directPtcChildCallWiring).
+    std::vector<std::string> direct_child_names;
+    std::string last_direct_child_id;
+    for (const ar::ToolCallBlock* call : calls) {
+      if (options.ptc_hidden_tools.count(call->name) != 0 && tools.Find(call->name) != nullptr) {
+        direct_child_names.push_back(call->name);
+        last_direct_child_id = call->id;
+      }
+    }
     for (const ar::ToolCallBlock* call : calls) {
       if (Cancelled(options)) {
         result.status = TurnStatus::kCancelled;
@@ -449,11 +476,18 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       tool_result.timestamp_ms = ar::NowMillis();
 
       Tool* tool = tools.Find(call->name);
+      const bool deferred_direct = tool != nullptr && options.deferred_tools.count(call->name) != 0 &&
+                                   gateway_calls.count(call) == 0;
       std::string deny_reason;
       bool hook_blocked = false;
       bool permission_blocked = false;
       std::string tool_error_code;
       nlohmann::json extension_args = call->arguments;
+      const bool direct_child_call =
+          tool != nullptr && options.ptc_hidden_tools.count(call->name) != 0;
+      if (direct_child_call) {
+        extension_args = RepairToolArguments(tool->Definition().schema, call->arguments);
+      }
       agent_extension::ToolCallCtx extension_call;
       extension_call.turn = extension_turn;
       extension_call.tool_call_id = call->id;
@@ -489,6 +523,12 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       } else if (hook_blocked) {
         tool_result.text = "Blocked by PreToolUse hook: " + deny_reason;
         tool_result.is_error = true;
+      } else if (deferred_direct) {
+        tool_result.text = "Tool \"" + call->name +
+                           "\" is deferred: find it with tool_search, then call mcp_invoke with its "
+                           "name and arguments.";
+        tool_result.is_error = true;
+        tool_error_code = "TOOL_DEFERRED";
       } else if (options.authorize &&
                  !options.authorize(tool->Definition(), extension_args, deny_reason)) {
         permission_blocked = true;
@@ -498,7 +538,7 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
         auto* nested_tool = dynamic_cast<NestedTool*>(tool);
         if (nested_tool != nullptr) {
           nested_tool->SetNestedToolExecutor([&](const std::string& nested_name,
-                                                  const nlohmann::json& nested_args) {
+                                                  const nlohmann::json& nested_args) -> NestedCall {
             Tool* child = tools.Find(nested_name);
             const std::string child_id = shared::NewUuid();
             if (child == nullptr || child == tool ||
@@ -512,31 +552,40 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
                               {"toolCallId", child_id}}}};
             }
 
-            ar::ToolCallBlock child_call{child_id, nested_name, nested_args};
-            if (events.on_tool_start) events.on_tool_start(child_call);
-            ar::ToolResultMessage child_result;
-            child_result.tool_call_id = child_id;
-            child_result.tool_name = nested_name;
-            child_result.timestamp_ms = ar::NowMillis();
-            nlohmann::json child_extension_args = nested_args;
-            agent_extension::ToolCallCtx child_extension_call;
-            child_extension_call.turn = extension_turn;
-            child_extension_call.tool_call_id = child_id;
-            child_extension_call.tool_name = nested_name;
-            child_extension_call.args = &child_extension_args;
-            child_extension_call.definition = &child->Definition();
-            child_extension_call.assistant_message = &message;
-            std::string child_deny_reason;
-            std::string child_error_code = "PTC_TOOL_EXECUTION_FAILED";
+            // The state outlives this call: the extension context points into it, and `complete`
+            // reads it on the host thread after the child has run on its own thread.
+            struct ChildCall {
+              ar::ToolCallBlock block;
+              nlohmann::json args;
+              agent_extension::ToolCallCtx extension;
+              ar::ToolResultMessage result;
+              std::string error_code = "PTC_TOOL_EXECUTION_FAILED";
+              std::string deny_reason;
+              bool refused = false;
+            };
+            auto state = std::make_shared<ChildCall>();
+            state->block = ar::ToolCallBlock{child_id, nested_name, nested_args};
+            state->args = nested_args;
+            if (events.on_tool_start) events.on_tool_start(state->block);
+            state->result.tool_call_id = child_id;
+            state->result.tool_name = nested_name;
+            state->result.timestamp_ms = ar::NowMillis();
+            state->extension.turn = extension_turn;
+            state->extension.tool_call_id = child_id;
+            state->extension.tool_name = nested_name;
+            state->extension.args = &state->args;
+            state->extension.definition = &child->Definition();
+            state->extension.assistant_message = &message;
+
             bool child_blocked = false;
             if (options.extensions != nullptr) {
               const agent_extension::ToolDecision decision =
-                  options.extensions->BeforeToolCall(child_extension_call);
+                  options.extensions->BeforeToolCall(state->extension);
               if (decision.block) {
                 child_blocked = true;
-                child_error_code = decision.permission_blocked ? "PTC_PERMISSION_DENIED"
-                                                               : "PTC_TOOL_BLOCKED";
-                child_deny_reason = decision.reason;
+                state->error_code =
+                    decision.permission_blocked ? "PTC_PERMISSION_DENIED" : "PTC_TOOL_BLOCKED";
+                state->deny_reason = decision.reason;
               }
             }
             if (options.hooks != nullptr && !options.hooks->empty()) {
@@ -547,63 +596,75 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
                   options.cwd);
               if (pre.blocked) {
                 if (!child_blocked) {
-                  child_error_code = "PTC_TOOL_BLOCKED";
-                  child_deny_reason = pre.reason;
+                  state->error_code = "PTC_TOOL_BLOCKED";
+                  state->deny_reason = pre.reason;
                 }
                 child_blocked = true;
               }
               ApplyHookSideEffects(pre, events, &context);
             }
+
+            NestedCall call;
+            call.mode = child->Definition().execution_mode;
             if (child_blocked) {
-              child_result.text = "Child tool call was blocked: " + child_deny_reason;
-              child_result.is_error = true;
+              state->refused = true;
+              const ToolResult refusal{nested_name,
+                                       "Child tool call was blocked: " + state->deny_reason, true};
+              call.execute = [refusal] { return refusal; };
             } else if (options.authorize &&
-                       !options.authorize(child->Definition(), child_extension_args,
-                                          child_deny_reason)) {
-              child_error_code = "PTC_PERMISSION_DENIED";
-              child_result.text = child_deny_reason.empty()
-                                      ? "Permission denied for " + nested_name
-                                      : child_deny_reason;
-              child_result.is_error = true;
+                       !options.authorize(child->Definition(), state->args, state->deny_reason)) {
+              state->refused = true;
+              state->error_code = "PTC_PERMISSION_DENIED";
+              const ToolResult refusal{nested_name,
+                                       state->deny_reason.empty()
+                                           ? "Permission denied for " + nested_name
+                                           : state->deny_reason,
+                                       true};
+              call.execute = [refusal] { return refusal; };
             } else {
-              ToolResult child_output = child->Execute(child_extension_args);
-              child_result.text = std::move(child_output.text);
-              child_result.is_error = child_output.is_error;
-              child_error_code = child_output.error_code.empty()
-                                     ? "PTC_TOOL_EXECUTION_FAILED"
-                                     : child_output.error_code;
-              if (child_output.terminate) child_result.is_error = false;
+              // The only part that may run off the host thread: the child and its own arguments.
+              call.execute = [child, state] { return child->Execute(state->args); };
             }
-            if (options.extensions != nullptr) {
-              const std::optional<std::string> replacement =
-                  options.extensions->AfterToolCall(child_extension_call, child_result.text,
-                                                    child_result.is_error);
-              if (replacement) child_result.text = *replacement;
-            }
-            if (options.hooks != nullptr && !options.hooks->empty()) {
-              plugin_hooks::Outcome post = options.hooks->Run(
-                  protocol::HookEvent::kPostToolUse, nested_name,
-                  plugin_hooks::Payload(protocol::HookEvent::kPostToolUse, options.session_id,
-                                        nested_name, nested_args,
-                                        nlohmann::json{{"text", child_result.text},
-                                                       {"is_error", child_result.is_error}},
-                                        ""),
-                  options.cwd);
-              ApplyHookSideEffects(post, events, &context);
-            }
-            if (events.on_tool_end) events.on_tool_end(child_result);
-            const bool failed = child_result.is_error;
-            nlohmann::json projected{{"status", failed ? "failed" : "complete"},
-                                     {"isError", failed},
-                                     {"output", child_result.text},
-                                     {"data", nlohmann::json::object()},
-                                     {"truncation", {{"truncated", "unknown"}}}};
-            if (failed) {
-              projected["error"] = {{"code", child_error_code},
-                                    {"message", child_result.text},
-                                    {"toolCallId", child_id}};
-            }
-            return projected;
+
+            call.complete = [&, state, child_id, nested_name](const ToolResult& output) {
+              state->result.text = output.text;
+              state->result.is_error = output.is_error;
+              if (!state->refused) {
+                state->error_code =
+                    output.error_code.empty() ? "PTC_TOOL_EXECUTION_FAILED" : output.error_code;
+                if (output.terminate) state->result.is_error = false;
+              }
+              if (options.extensions != nullptr) {
+                const std::optional<std::string> replacement = options.extensions->AfterToolCall(
+                    state->extension, state->result.text, state->result.is_error);
+                if (replacement) state->result.text = *replacement;
+              }
+              if (options.hooks != nullptr && !options.hooks->empty()) {
+                plugin_hooks::Outcome post = options.hooks->Run(
+                    protocol::HookEvent::kPostToolUse, nested_name,
+                    plugin_hooks::Payload(protocol::HookEvent::kPostToolUse, options.session_id,
+                                          nested_name, state->args,
+                                          nlohmann::json{{"text", state->result.text},
+                                                         {"is_error", state->result.is_error}},
+                                          ""),
+                    options.cwd);
+                ApplyHookSideEffects(post, events, &context);
+              }
+              if (events.on_tool_end) events.on_tool_end(state->result);
+              const bool failed = state->result.is_error;
+              nlohmann::json projected{{"status", failed ? "failed" : "complete"},
+                                       {"isError", failed},
+                                       {"output", state->result.text},
+                                       {"data", nlohmann::json::object()},
+                                       {"truncation", {{"truncated", "unknown"}}}};
+              if (failed) {
+                projected["error"] = {{"code", state->error_code},
+                                      {"message", state->result.text},
+                                      {"toolCallId", child_id}};
+              }
+              return projected;
+            };
+            return call;
           });
         }
         ToolResult output;
@@ -638,6 +699,9 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
         ApplyHookSideEffects(post, events, &context);
       }
 
+      if (direct_child_call && call->id == last_direct_child_id) {
+        tool_result.text += "\n" + RenderDirectCallReminder(direct_child_names);
+      }
       if (events.on_tool_end) events.on_tool_end(tool_result);
       observations.push_back(tool_result);
       observation_args.push_back(call->arguments);
@@ -645,7 +709,9 @@ TurnResult RunTurn(ar::Provider& provider, const ar::ModelConfig& model, ar::Con
       observation_error_codes.push_back(
           tool_result.is_error ? std::move(tool_error_code) : std::string());
       if (terminate) {
-        // A lifecycle tool ends the Turn as soon as its result is recorded.
+        // A lifecycle tool ends the Turn as soon as its result is recorded. The result is kept in
+        // the history too, so the call the assistant made stays paired with its result.
+        context.messages.push_back(std::move(tool_result));
         result.status = TurnStatus::kSucceeded;
         result.stop_reason = message.stop_reason;
         return result;

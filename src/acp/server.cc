@@ -797,6 +797,8 @@ nlohmann::json Server::SessionList(const nlohmann::json& params) {
   std::vector<protocol::SessionMetadata> eligible;
   for (const protocol::SessionMetadata& metadata : all) {
     if (IsInternalSubagentSession(metadata)) continue;
+    // Peek Sessions (the `/btw` side questions) are hidden from the list.
+    if (metadata.kind == protocol::SessionKind::kPeek) continue;
     const std::optional<std::string> session_cwd = ComparableAbsolutePath(metadata.workspace_dir);
     if (!session_cwd) continue;
     if (requested_cwd && *session_cwd != *requested_cwd) continue;
@@ -928,6 +930,8 @@ app::RunOutcome Server::RunOnce(const std::shared_ptr<SessionState>& session,
   request.permission = session->permission;
   request.context_mode = session->context_mode;
   request.prompt_mode = session->prompt_mode;
+  // threadGoal in config.yaml: the goal tools are offered to every Turn of this process.
+  request.thread_goal = options_.goals_enabled;
   if (!options_.system_prompt.empty()) request.system_prompt = options_.system_prompt;
   request.append_system_prompt = options_.append_system_prompt;
   // Every Turn of this process can delegate: the `task` tool is projected by the
@@ -1501,6 +1505,25 @@ agent_modules::subagent::AgentStatus StoredDelegationStatus(
 
 }  // namespace
 
+namespace {
+
+// "provider/model", with the "#variant" suffix when the reference has one (the form
+// ParseModelReference reads back).
+std::string ReferenceText(const agent_runtime::ModelReference& reference) {
+  std::string text = reference.provider_id + "/" + reference.model_id;
+  if (!reference.variant.empty()) text += "#" + reference.variant;
+  return text;
+}
+
+// Total tokens of one Turn: the provider's total when it reported one, else the sum of the
+// fresh and cached counts.
+std::int64_t TotalTokensOf(const agent_runtime::Usage& usage) {
+  if (usage.total_tokens > 0) return usage.total_tokens;
+  return usage.input + usage.output + usage.cache_read + usage.cache_write;
+}
+
+}  // namespace
+
 void Server::StartDelegation() {
   agent_modules::subagent::Runner runner;
   runner.create_session = [this](const std::string& parent_session_id, const std::string& title,
@@ -1533,6 +1556,21 @@ void Server::StartDelegation() {
       [this](const std::string& root_session_id) { NotifyDelegationUpdate(root_session_id); });
 }
 
+agent_modules::bunny::AssignmentStore::CreateSessionFn Server::AssignmentSessionFactory() {
+  return [this](const std::string& parent_session_id, const std::string& title,
+                std::string& error) -> std::string {
+    // FindSession throws for a parent that is not attached; the store only sees an empty id.
+    try {
+      return CreateDelegatedSession(parent_session_id, title, "", error);
+    } catch (const RpcError& failure) {
+      error = failure.message;
+    } catch (const std::exception& failure) {
+      error = failure.what();
+    }
+    return "";
+  };
+}
+
 std::string Server::CreateDelegatedSession(const std::string& parent_session_id,
                                           const std::string& title,
                                           const std::string& agent_name, std::string& error) {
@@ -1547,6 +1585,9 @@ std::string Server::CreateDelegatedSession(const std::string& parent_session_id,
   child.parent_session_id = parent_session_id;
   child.title = title;
   child.agent_name = agent_name.empty() ? parent_metadata.agent_name : agent_name;
+  // The child's own model source and role are set when its Turn is about to run.
+  child.model_source.clear();
+  child.subagent_role.clear();
   child.status = protocol::SessionStatusView::kStarted;
   child.activity = protocol::SessionActivityState::kRunning;
   child.created_at_ms = agent_runtime::NowMillis();
@@ -1588,6 +1629,7 @@ agent_modules::subagent::ChildOutcome Server::RunDelegatedTurn(
   }
   app::RunOutcome run;
   try {
+    ApplyChildModel(spec, *session);
     run = RunOnce(session, spec.prompt, spec.session_id);
   } catch (const RpcError& error) {
     run.status = protocol::ExecStatus::kFailed;
@@ -1611,6 +1653,60 @@ agent_modules::subagent::ChildOutcome Server::RunDelegatedTurn(
       break;
   }
   return outcome;
+}
+
+void Server::ApplyChildModel(const agent_modules::subagent::ChildSpec& spec,
+                             SessionState& child) {
+  std::string parent_model;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sessions_.find(spec.parent_session_id);
+    if (it != sessions_.end()) parent_model = it->second->model;
+  }
+  // The parent Turn runs the Runtime default when the parent names no model.
+  if (parent_model.empty()) parent_model = ReferenceText(DefaultReference(config_));
+
+  const std::string role = agent_modules::subagent::RoleOf(spec.agent_name);
+  const agent_modules::subagent::ChildModelChoice choice =
+      agent_modules::subagent::ChooseChildModel(role, spec.requested_model,
+                                                config_.subagent_model, parent_model);
+  // A model other than the parent's does not carry the parent's effort: it runs that
+  // model's own default. Naming the parent's model keeps the effort.
+  if (choice.model != parent_model) child.effort.clear();
+  child.model = choice.model;
+
+  std::string error;
+  protocol::SessionMetadata metadata;
+  if (!store_.Load(spec.session_id, metadata, error)) return;
+  agent_runtime::ModelReference reference;
+  if (agent_runtime::ParseModelReference(choice.model, reference, error)) {
+    metadata.model = protocol::ModelIdentity{reference.provider_id, reference.model_id,
+                                             reference.variant};
+  }
+  metadata.model_source = agent_modules::subagent::ModelSourceName(choice.source);
+  metadata.subagent_role = role;
+  store_.SaveMetadata(metadata, error);
+}
+
+agent_modules::subagent::DelegationTokens Server::DelegationTokensOf(
+    const std::string& root_session_id) const {
+  std::vector<std::string> session_ids{root_session_id};
+  std::string error;
+  for (const agent_modules::subagent::Member& member :
+       DelegationMembers(root_session_id, error)) {
+    session_ids.push_back(member.session_id);
+  }
+  std::vector<agent_modules::subagent::TokenUsageRecord> records;
+  for (const std::string& session_id : session_ids) {
+    protocol::SessionMetadata metadata;
+    if (!store_.Load(session_id, metadata, error)) continue;
+    std::vector<app::TurnUsageRecord> turns;
+    if (!store_.LoadUsage(metadata, turns, error)) continue;
+    for (const app::TurnUsageRecord& turn : turns) {
+      records.push_back({turn.role, TotalTokensOf(turn.usage)});
+    }
+  }
+  return agent_modules::subagent::SummarizeDelegationTokens(records);
 }
 
 std::optional<agent_modules::subagent::AgentStatus> Server::LiveDelegationStatus(
@@ -1693,8 +1789,15 @@ nlohmann::json Server::DelegationSnapshot(const std::string& root_session_id) co
   for (const agent_modules::subagent::Member& member : DelegationMembers(root_session_id, error)) {
     members.push_back(agent_modules::subagent::MemberJson(member));
   }
+  const agent_modules::subagent::DelegationTokens tokens = DelegationTokensOf(root_session_id);
   return nlohmann::json{
-      {"schemaVersion", 1}, {"rootSessionId", root_session_id}, {"members", members}};
+      {"schemaVersion", 1},
+      {"rootSessionId", root_session_id},
+      {"members", members},
+      {"tokens",
+       nlohmann::json{{"coordinatorTokens", tokens.coordinator_tokens},
+                      {"workerTokens", tokens.worker_tokens},
+                      {"workerShare", tokens.worker_share}}}};
 }
 
 std::string Server::RequireDelegatedAgent(const std::string& session_id,

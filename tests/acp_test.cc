@@ -1,9 +1,16 @@
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <istream>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <ostream>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <thread>
 #include <vector>
@@ -67,6 +74,213 @@ class ScriptedAcpProvider : public agent_runtime::Provider {
   std::shared_ptr<std::vector<std::string>> user_texts_;
   std::chrono::milliseconds delay_;
 };
+
+// Gate for a Turn that must stay in flight: the Turn whose last user message is
+// `blocked_text` waits in the model call until `release` is set. The wait gives
+// up after ten seconds so a broken test cannot hang.
+struct PromptGate {
+  std::string blocked_text;
+  std::atomic<bool> entered{false};
+  std::atomic<bool> release{false};
+};
+
+// Like ScriptedAcpProvider, but the call for `gate->blocked_text` takes its
+// scripted reply first and then blocks until the gate is released.
+class BlockingAcpProvider : public agent_runtime::Provider {
+ public:
+  BlockingAcpProvider(std::shared_ptr<std::deque<AssistantMessage>> script,
+                      std::shared_ptr<std::vector<std::string>> user_texts,
+                      std::shared_ptr<PromptGate> gate)
+      : script_(std::move(script)), user_texts_(std::move(user_texts)), gate_(std::move(gate)) {}
+
+  AssistantMessage Stream(const agent_runtime::ModelConfig&,
+                          const agent_runtime::Context& context,
+                          const agent_runtime::StreamCallbacks& callbacks) override {
+    std::string last_user;
+    for (const agent_runtime::Message& message : context.messages) {
+      if (const auto* user = std::get_if<agent_runtime::UserMessage>(&message)) {
+        last_user = user->text;
+      }
+    }
+    user_texts_->push_back(last_user);
+    AssistantMessage reply = script_->empty() ? Reply("") : script_->front();
+    if (!script_->empty()) script_->pop_front();
+    if (last_user == gate_->blocked_text) {
+      gate_->entered = true;
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+      while (!gate_->release.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    }
+    if (callbacks.on_text_delta) {
+      const std::string text = agent_runtime::TextOf(reply);
+      if (!text.empty()) callbacks.on_text_delta(text);
+    }
+    return reply;
+  }
+
+ private:
+  std::shared_ptr<std::deque<AssistantMessage>> script_;
+  std::shared_ptr<std::vector<std::string>> user_texts_;
+  std::shared_ptr<PromptGate> gate_;
+};
+
+// Request input the test feeds while Serve runs. A read blocks until a line is
+// pushed or the input is closed.
+class LiveRequests : public std::streambuf {
+ public:
+  void Push(const std::string& line) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      lines_.push_back(line + "\n");
+    }
+    ready_.notify_all();
+  }
+
+  void Close() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+    }
+    ready_.notify_all();
+  }
+
+ protected:
+  int_type underflow() override {
+    std::unique_lock<std::mutex> lock(mutex_);
+    ready_.wait(lock, [this] { return !lines_.empty() || closed_; });
+    if (lines_.empty()) return traits_type::eof();
+    current_ = std::move(lines_.front());
+    lines_.pop_front();
+    setg(&current_[0], &current_[0], &current_[0] + current_.size());
+    return traits_type::to_int_type(*gptr());
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<std::string> lines_;
+  bool closed_ = false;
+  std::string current_;
+};
+
+// Output the test reads while Serve is still writing to it.
+class LiveOutput : public std::streambuf {
+ public:
+  std::string Text() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return text_;
+  }
+
+ protected:
+  int_type overflow(int_type c) override {
+    if (!traits_type::eq_int_type(c, traits_type::eof())) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      text_.push_back(traits_type::to_char_type(c));
+    }
+    return traits_type::not_eof(c);
+  }
+
+  std::streamsize xsputn(const char* data, std::streamsize count) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    text_.append(data, static_cast<std::size_t>(count));
+    return count;
+  }
+
+ private:
+  mutable std::mutex mutex_;
+  std::string text_;
+};
+
+// Runs Server::Serve on its own thread over a live channel: requests can be
+// sent while a prompt is still running, and responses are read as they arrive.
+// Destroying it closes the input and joins Serve.
+class LiveServe {
+ public:
+  explicit LiveServe(Server& server)
+      : in_(&requests_), out_(&output_), thread_([this, &server] {
+          server.Serve(in_, out_, nullptr);
+        }) {}
+
+  ~LiveServe() { Close(); }
+
+  void Send(const std::string& request) { requests_.Push(request); }
+
+  void Close() {
+    requests_.Close();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  std::vector<nlohmann::json> Messages() const {
+    std::vector<nlohmann::json> messages;
+    std::istringstream lines(output_.Text());
+    std::string line;
+    while (std::getline(lines, line)) {
+      if (line.empty()) continue;
+      nlohmann::json value = nlohmann::json::parse(line, nullptr, false);
+      if (!value.is_discarded()) messages.push_back(std::move(value));
+    }
+    return messages;
+  }
+
+  // The response to request `id`, or null JSON if none arrives within ten seconds.
+  nlohmann::json WaitForResponse(int id) const {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (std::chrono::steady_clock::now() < deadline) {
+      for (const nlohmann::json& message : Messages()) {
+        if (message.contains("id") && message["id"].is_number_integer() &&
+            message["id"].get<int>() == id && !message.contains("method")) {
+          return message;
+        }
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return nlohmann::json();
+  }
+
+  bool HasResponse(int id) const {
+    for (const nlohmann::json& message : Messages()) {
+      if (message.contains("id") && message["id"].is_number_integer() &&
+          message["id"].get<int>() == id && !message.contains("method")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  LiveRequests requests_;
+  LiveOutput output_;
+  std::istream in_;
+  std::ostream out_;
+  std::thread thread_;
+};
+
+// The visible text of a ledger: user messages and assistant replies.
+std::string LedgerText(const std::vector<agent_runtime::Message>& messages) {
+  std::string text;
+  for (const agent_runtime::Message& message : messages) {
+    if (const auto* user = std::get_if<agent_runtime::UserMessage>(&message)) {
+      text += user->text + "\n";
+    }
+    if (const auto* assistant = std::get_if<AssistantMessage>(&message)) {
+      text += agent_runtime::TextOf(*assistant) + "\n";
+    }
+  }
+  return text;
+}
+
+std::string PromptRequest(int id, const std::string& session_id, const std::string& text) {
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+         R"(,"method":"session/prompt","params":{"sessionId":")" + session_id +
+         R"(","prompt":[{"type":"text","text":")" + text + R"("}]}})";
+}
+
+std::string BtwRequest(int id, const std::string& session_id, const std::string& question) {
+  return R"({"jsonrpc":"2.0","id":)" + std::to_string(id) +
+         R"(,"method":"mcode/session/btw","params":{"sessionId":")" + session_id +
+         R"(","question":")" + question + R"("}})";
+}
 
 class AcpServerTest : public ::testing::Test {
  protected:
@@ -960,6 +1174,127 @@ TEST_F(AcpServerTest, SideQuestionNeedsASettledReply) {
   EXPECT_EQ(response["error"]["code"], kInvalidParams);
   EXPECT_NE(response["error"]["message"].get<std::string>().find("no settled reply"),
             std::string::npos);
+}
+
+// The side question is answered while the main prompt of the same Session is
+// still blocked in its model call.
+TEST_F(AcpServerTest, SideQuestionAnswersWhileTheMainPromptIsStillRunning) {
+  UseScriptedReplies({"settled reply", "main answer", "side answer"});
+  auto gate = std::make_shared<PromptGate>();
+  gate->blocked_text = "long task";
+  ServerOptions options;
+  options.version = "1.2.3";
+  auto script = replies_;
+  auto texts = user_texts_;
+  options.provider_factory = [script, texts, gate](agent_runtime::Api) {
+    return std::unique_ptr<agent_runtime::Provider>(new BlockingAcpProvider(script, texts, gate));
+  };
+  Server server(config_, *store_, options);
+  const std::string cwd = (root_ / "workspace").string();
+  LiveServe live(server);
+  // Declared after `live`, so it runs before `live` is closed and the model call
+  // is never left waiting out its timeout.
+  struct ReleaseOnExit {
+    PromptGate& gate;
+    ~ReleaseOnExit() { gate.release = true; }
+  } release_on_exit{*gate};
+
+  live.Send(R"({"jsonrpc":"2.0","id":1,"method":"session/new","params":{"cwd":")" + cwd + R"("}})");
+  const nlohmann::json created = live.WaitForResponse(1);
+  ASSERT_TRUE(created.contains("result")) << created.dump();
+  const std::string session_id = created["result"]["sessionId"].get<std::string>();
+
+  live.Send(PromptRequest(2, session_id, "first question"));
+  ASSERT_TRUE(live.WaitForResponse(2).contains("result"));
+
+  live.Send(PromptRequest(3, session_id, "long task"));
+  const auto model_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!gate->entered.load() && std::chrono::steady_clock::now() < model_deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  ASSERT_TRUE(gate->entered.load()) << "the main Turn never reached the model";
+  ASSERT_FALSE(live.HasResponse(3));
+
+  protocol::SessionMetadata parent;
+  std::string error;
+  ASSERT_TRUE(store_->Load(session_id, parent, error)) << error;
+  const std::size_t ledger_before = store_->LoadLedger(parent, error).size();
+  ASSERT_TRUE(error.empty()) << error;
+
+  live.Send(BtwRequest(4, session_id, "btw side question"));
+  const nlohmann::json answer = live.WaitForResponse(4);
+  ASSERT_TRUE(answer.contains("result")) << answer.dump();
+  EXPECT_EQ(answer["result"]["answer"], "side answer");
+  // The main prompt is still blocked: its response has not been written.
+  EXPECT_FALSE(live.HasResponse(3));
+
+  // Released now; the main prompt then answers with its own reply.
+  gate->release = true;
+  const nlohmann::json finished = live.WaitForResponse(3);
+  ASSERT_TRUE(finished.contains("result")) << finished.dump();
+  EXPECT_EQ(finished["result"]["stopReason"], "end_turn");
+  const std::string text = LedgerText(store_->LoadLedger(parent, error));
+  EXPECT_NE(text.find("main answer"), std::string::npos) << text;
+  EXPECT_EQ(text.find("btw side question"), std::string::npos) << text;
+  EXPECT_EQ(text.find("side answer"), std::string::npos) << text;
+}
+
+// The side question leaves the parent Session's history as it was.
+TEST_F(AcpServerTest, SideQuestionLeavesTheParentLedgerUntouched) {
+  UseScriptedReplies({"settled reply", "side answer"});
+  const std::string session_id = NewSession((root_ / "workspace").string());
+  ASSERT_FALSE(session_id.empty());
+  const nlohmann::json prompt = Response(Serve({PromptRequest(2, session_id, "first question")}), 2);
+  ASSERT_TRUE(prompt.contains("result")) << prompt.dump();
+
+  protocol::SessionMetadata parent;
+  std::string error;
+  ASSERT_TRUE(store_->Load(session_id, parent, error)) << error;
+  const std::vector<agent_runtime::Message> before = store_->LoadLedger(parent, error);
+  ASSERT_TRUE(error.empty()) << error;
+  ASSERT_FALSE(before.empty());
+
+  const nlohmann::json answer =
+      Response(Serve({BtwRequest(3, session_id, "btw side question")}), 3);
+  ASSERT_TRUE(answer.contains("result")) << answer.dump();
+  EXPECT_EQ(answer["result"]["answer"], "side answer");
+
+  const std::vector<agent_runtime::Message> after = store_->LoadLedger(parent, error);
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_EQ(after.size(), before.size());
+  const std::string text = LedgerText(after);
+  EXPECT_EQ(text.find("btw side question"), std::string::npos) << text;
+  EXPECT_EQ(text.find("side answer"), std::string::npos) << text;
+}
+
+// The side Session is a hidden peek branch of the parent: the question and answer
+// live there, and session/list does not offer it.
+TEST_F(AcpServerTest, SideSessionIsAPeekBranchAndStaysOutOfTheSessionList) {
+  UseScriptedReplies({"settled reply", "side answer"});
+  const std::string session_id = NewSession((root_ / "workspace").string());
+  ASSERT_FALSE(session_id.empty());
+  ASSERT_TRUE(Response(Serve({PromptRequest(2, session_id, "first question")}), 2).contains("result"));
+  ASSERT_TRUE(Response(Serve({BtwRequest(3, session_id, "btw side question")}), 3).contains("result"));
+
+  std::string error;
+  std::vector<protocol::SessionMetadata> side;
+  for (const protocol::SessionMetadata& metadata : store_->List(0, error)) {
+    if (metadata.parent_session_id == session_id) side.push_back(metadata);
+  }
+  ASSERT_EQ(side.size(), 1u);
+  EXPECT_EQ(side[0].kind, protocol::SessionKind::kPeek);
+  EXPECT_EQ(side[0].type, protocol::SessionTypeView::kBranch);
+  EXPECT_EQ(side[0].parent_session_id, session_id);
+  EXPECT_EQ(side[0].title, "BTW");
+  const std::vector<agent_runtime::Message> side_ledger = store_->LoadLedger(side[0], error);
+  ASSERT_TRUE(error.empty()) << error;
+  EXPECT_NE(LedgerText(side_ledger).find("btw side question"), std::string::npos);
+
+  const nlohmann::json listed = Response(
+      Serve({R"({"jsonrpc":"2.0","id":4,"method":"session/list","params":{}})"}), 4);
+  ASSERT_TRUE(listed.contains("result")) << listed.dump();
+  ASSERT_EQ(listed["result"]["sessions"].size(), 1u) << listed.dump();
+  EXPECT_EQ(listed["result"]["sessions"][0]["sessionId"], session_id);
 }
 
 TEST_F(AcpServerTest, ThreadGoalConfigDisablesTheExtensions) {

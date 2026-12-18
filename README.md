@@ -100,6 +100,14 @@ follows `packages/code-acp` and `packages/tui/src/acp`:
 - Extension notifications (`mcode/session/current_session_update`, `queue_update`,
   `goal_update`, `delegation_update`) are sent only to a client that opts in through
   `_meta["minimax-code/extensions"]` in `initialize`, as in the reference.
+- Thread Goal inside a Run (`src/local-runtime-v2/goal_turn.h`): while `threadGoal` is on, or the
+  Session already has a goal, the model is offered `create_goal`, `get_goal` and `update_goal`
+  (`status`: `complete` or `blocked`, optional `reason`). Every Turn's tokens (input, cache writes,
+  cache reads, output) are charged to the Session's goal. An active goal that is not over its
+  token budget starts another Turn of the same Run, with a hidden continuation message, until the
+  goal is complete, blocked, paused, budget_limited or usage_limited. A Run stops after 10 goal
+  Turns in total, the first one included (`TurnRequest::goal_turn_limit`); it then reports the
+  limit as a warning and the goal stays active.
 
 An ASK permission decision becomes a `session/request_permission` round trip. The current ACP
 server does not advertise or persist `allow_always`; `allow-once` is supported. `mcode/session/steer`
@@ -296,13 +304,37 @@ Known reduced behavior:
 - PTC is experimental and runs the QuickJS worker (`scripts/ptc/worker.mjs`, Node.js 16+ with the
   locked `quickjs-emscripten` 0.31.0). Aligned with upstream: the guest sandbox and bridge,
   direct-only stubs, the tool-call limit refusal, the console and dropped-field notes, the
-  `<ptc_error>` failure lines with the wall-clock hint, and the 64 KiB outer limit with the
-  head-truncation notice. Not aligned: child calls run one at a time on the host, so `Promise.all`
-  does not provide upstream's concurrent/sequential scheduler; a synchronous child tool cannot be
-  interrupted until it returns; the Turn deadline caps the program but not a batch clock or
-  admission pauses; return values are head-truncated rather than structurally shortened and
-  never spilled to an artifact; the `store`/`load`, script import, saved scripts, retained facts
-  and media projection are absent.
+  `<ptc_error>` failure lines with the wall-clock hint, the 64 KiB outer limit with structural
+  shortening of an oversized return value (the whole value saved as an artifact in
+  `reports/tool-output`), the direct-call reminder for children the model calls by name, and the
+  `# Tool calls in this turn (PTC)` system-prompt section after the identity. Sub-calls are
+  scheduled like upstream's: at most 16 parallel at once, a sequential sub-call runs alone, and a
+  sequential sub-call at the head of the queue holds back the calls behind it. Children run on
+  their own threads; `read`, `grep` and `glob` are parallel and `bash`, writes, MCP and ACP tools
+  are sequential. A Turn cancel stops the running `bash` command, and a program that returns
+  before its sub-calls settle gets `PTC_INCOMPLETE`.
+
+  Differences that remain: the before/after-tool hooks, permission checks and events run on the
+  host thread in call order, so only the child's own `Execute` overlaps (upstream runs the whole
+  per-call pipeline concurrently); a running MCP tool or a running `read` is not interrupted, and
+  cancel and deadlines wait for it to return; the Turn deadline caps the program but not a batch
+  clock or admission pauses; in the system prompt `r.output` replaces `r.data.content` (C++ read
+  results have empty `data`) and the `bash` clause says `timeout_ms` is at most 300,000 ms without
+  the batch-clock extension; the `store`/`load`, script import, saved scripts, retained facts and
+  media projection are absent.
+
+MCP Tool Search (`mcpToolSearch` in `config.yaml`) keeps large MCP toolsets out of the model's tool
+list: when a Turn has more than 64 MCP tools, or their definitions exceed 15% of the context window
+(a fixed 27,500-token budget applies while no ratio is configured), the tools are deferred. The model
+finds them with `tool_search` (BM25 over name, description and schema, Chinese included) and calls
+them with `mcp_invoke`; the call is authorized and hooked under the target's own name, and a direct
+call of a deferred tool is refused. Not aligned: PTC Turns keep the full list; there is no
+prefix-window freeze, `namespace`, `select:`, paging or `directCall`; the search result format is the
+C++ one.
+
+PTC alignment status, the remaining work order and the automated check live in `parity/`:
+`node parity/check.mjs` (or `--strict`) runs the build, the upstream golden cases, the PTC tests,
+the real QuickJS worker and the full suite against a recorded baseline. See `parity/PLAN.md`.
 
 ## SDK
 

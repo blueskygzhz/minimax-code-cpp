@@ -101,9 +101,21 @@ struct AcpAgentConfig {
 
 struct Config {
   std::string model;  // "provider/model"
+  // `subagentModel`: the "provider/model" a worker child Agent runs instead of the parent's model
+  // when its task names no model. Empty keeps the parent's model.
+  std::string subagent_model;
   // The checkpoint request shape; the reference default is shared_prefix.
   std::string compaction_request_shape = "shared_prefix";
   bool ptc_enabled = false;
+  // Tool Search deferral of MCP tools (upstream mcpToolSearch); see agent-tools/tool_search.h.
+  struct McpToolSearch {
+    bool enabled = true;
+    // A configured ratio of the context window replaces the fixed 27,500-token budget.
+    std::optional<double> threshold_pct;
+    int min_defer_count = 1;
+    int top_k_default = 5;
+    int top_k_max = 20;
+  } mcp_tool_search;
   protocol::PermissionMode permission = protocol::PermissionMode::kSmart;
   std::map<std::string, ProviderConfig> providers;
   std::vector<HookConfig> hooks;
@@ -113,6 +125,10 @@ struct Config {
 };
 
 Config DefaultConfig();
+
+// True for "<provider>/<model>" with both parts non-empty (an optional "#variant" suffix is
+// allowed on the model part).
+bool IsSourceQualifiedModel(const std::string& text);
 
 // Parses `path` into `out`, starting from DefaultConfig(). A JSON file is
 // detected by its first non-space character; everything else is read as the

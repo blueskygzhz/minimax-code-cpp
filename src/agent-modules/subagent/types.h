@@ -105,4 +105,42 @@ struct EntryWindow {
 EntryWindow SliceEntries(const std::vector<std::string>& ids, std::size_t limit,
                          const std::string& before);
 
+// The role of a delegated Session, from the `agent_name` the task named:
+// "explore", "worker", "verifier", or "other" for the primary aliases (main, mavis).
+std::string RoleOf(const std::string& agent_name);
+
+// Where a child Agent's model came from, in the order ChooseChildModel applies them.
+enum class ModelSource { kTask, kSubagentModel, kParent };
+
+// The reportable name: "task", "subagentModel" or "parent".
+const char* ModelSourceName(ModelSource source);
+
+struct ChildModelChoice {
+  std::string model;  // "provider/model", or "" when the parent has no model either
+  ModelSource source = ModelSource::kParent;
+};
+
+// task model > config `subagentModel` > parent model. `subagentModel` only applies to the
+// worker role; explore and verifier children keep the parent's model unless the task names one.
+// Empty strings count as "not given".
+ChildModelChoice ChooseChildModel(const std::string& role, const std::string& task_model,
+                                  const std::string& subagent_model,
+                                  const std::string& parent_model);
+
+// One Turn's usage, attributed to the role of its Session: "coordinator" for a root Session,
+// "worker" for a delegated child Session. `tokens` is the Turn's total token count.
+struct TokenUsageRecord {
+  std::string role;
+  std::int64_t tokens = 0;
+};
+
+// Totals of one delegation tree. worker_share = worker / (coordinator + worker), 0 when both are 0.
+struct DelegationTokens {
+  std::int64_t coordinator_tokens = 0;
+  std::int64_t worker_tokens = 0;
+  double worker_share = 0.0;
+};
+
+DelegationTokens SummarizeDelegationTokens(const std::vector<TokenUsageRecord>& records);
+
 }  // namespace mcode::agent_modules::subagent

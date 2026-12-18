@@ -1,11 +1,15 @@
 #include "agent-tools/ptc_tool.h"
 
+#include "agent-tools/ptc_return_value.h"
+#include "agent-tools/ptc_scheduler.h"
+
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/types.h>
@@ -14,7 +18,11 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace mcode::agent_tools {
 namespace {
@@ -24,13 +32,15 @@ constexpr std::size_t kMaxBridgeMessageBytes = 16 * 1024 * 1024;
 constexpr std::size_t kMaxConsoleBytes = 16 * 1024;
 constexpr std::size_t kMaxOuterResultBytes = 64 * 1024;
 constexpr int kMaxToolCalls = 100;
+// Upstream PTC_LIMITS.maxConcurrentToolCalls: parallel sub-calls at once.
+constexpr std::size_t kMaxConcurrentToolCalls = 16;
 constexpr std::int64_t kDefaultWallClockMs = 120000;
 constexpr std::int64_t kMaxWallClockMs = 3600000;
-constexpr std::array<const char*, 20> kDirectOnlyToolNames = {
+constexpr std::array<const char*, 21> kDirectOnlyToolNames = {
     "ask_user", "send_to_user", "working_state", "request_feature_enable",
     "request_plugin", "EnterPlanMode", "ExitPlanMode", "create_goal", "get_goal",
-    "update_goal", "skill", "tool_search", "website_deploy", "task", "task_append",
-    "code_review", "advisor", "run_code", "wrap_up", "mavis"};
+    "update_goal", "skill", "tool_search", "history_search", "website_deploy", "task",
+    "task_append", "code_review", "advisor", "run_code", "wrap_up", "mavis"};
 
 bool IsDirectOnlyTool(const std::string& name) {
   return std::find(kDirectOnlyToolNames.begin(), kDirectOnlyToolNames.end(), name) !=
@@ -88,14 +98,6 @@ std::int64_t ResolveWallClock(const json& arguments) {
   return static_cast<std::int64_t>(requested);
 }
 
-// Cuts at a UTF-8 boundary, so the kept prefix is always valid text.
-std::string TruncateUtf8(const std::string& text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) return text;
-  std::size_t cut = max_bytes;
-  while (cut > 0 && (static_cast<unsigned char>(text[cut]) & 0xC0) == 0x80) --cut;
-  return text.substr(0, cut);
-}
-
 // Upstream run-code wall-clock hint, shown in every wall_clock_exceeded result.
 const std::string kWallClockHint =
     "A program stops after 120 seconds by default. For a longer program, pass timeout_ms to "
@@ -118,34 +120,96 @@ std::string JoinPresent(const std::vector<std::string>& parts) {
   return joined;
 }
 
-// Upstream ptcReturnTruncationNotice with no artifact: the host keeps the value's head.
-std::string ReturnTruncationNotice(std::size_t shown_bytes, std::size_t total_bytes) {
-  return "[run_code result truncated: showing " + std::to_string(shown_bytes) + " of " +
-         std::to_string(total_bytes) +
-         " bytes. Return a smaller value or aggregate inside the code.]";
-}
+// Upstream OuterText: the final text, whether the program return was cut, and whether a
+// mandatory note could not be delivered (PTC_DELIVERY_INCOMPLETE).
+struct OuterText {
+  std::string text;
+  bool incomplete = false;
+  bool truncated = false;
+};
 
 // Upstream incompleteOuterText: the mandatory notes stay, the program return is not delivered.
-std::string IncompleteOuterText(const std::string& notes) {
+OuterText IncompleteOuterText(const std::string& notes) {
   const std::string marker =
       "\n<ptc_error code=\"PTC_DELIVERY_INCOMPLETE\">PTC output exceeded the outer result limit. "
       "Mandatory feedback or the program return was not delivered in full.</ptc_error>";
-  return TruncateUtf8(notes, kMaxOuterResultBytes - marker.size()) + marker;
+  const auto limit = static_cast<std::int64_t>(kMaxOuterResultBytes);
+  return {TruncateUtf8(notes, limit - static_cast<std::int64_t>(marker.size())) + marker, true,
+          false};
+}
+
+// Upstream returnShortening: the shortened body and the text it is placed in.
+struct ReturnShortening {
+  std::string notes;
+  std::string before;  // notes and console plus the line break, when present
+  std::string body;
+  PtcReturnShortenResult shortened;
+};
+
+// Upstream placeReturnValue: the structured form when it fits, else the beginning of the value.
+OuterText PlaceReturnValue(const ReturnShortening& shortening, const PtcReturnSpill* spill) {
+  const auto limit = static_cast<std::int64_t>(kMaxOuterResultBytes);
+  const auto before = static_cast<std::int64_t>(shortening.before.size());
+  const auto total = static_cast<std::int64_t>(shortening.body.size());
+  if (shortening.shortened.report.mode != "head") {
+    const auto shown = static_cast<std::int64_t>(shortening.shortened.text.size());
+    const std::string notice =
+        PtcReturnTruncationNotice(shown, total, spill, &shortening.shortened.report);
+    if (before + shown + 1 + static_cast<std::int64_t>(notice.size()) <= limit) {
+      return {shortening.before + shortening.shortened.text + "\n" + notice, false, true};
+    }
+  }
+  // Keep the beginning, as before structured shortening: reached when the structure cannot fit
+  // or when the note, naming a long artifact path, outgrew the bytes reserved for it.
+  const auto notice_for = [&](std::int64_t shown) {
+    return PtcReturnTruncationNotice(shown, total, spill, nullptr);
+  };
+  const std::string total_notice = "\n" + notice_for(total);
+  const std::int64_t available = limit - before - static_cast<std::int64_t>(total_notice.size());
+  if (available < 0) return IncompleteOuterText(shortening.notes);
+  const std::string shown = TruncateUtf8(shortening.body, available);
+  return {shortening.before + shown + "\n" +
+              notice_for(static_cast<std::int64_t>(shown.size())),
+          false, true};
+}
+
+// Upstream withReturnSpill / spillPtcReturnValue: the whole value, indented, saved as an artifact.
+PtcReturnSpill SpillReturnValue(const std::string& body, const ReturnArtifactWriter& writer) {
+  std::string text = body;
+  const json parsed = json::parse(body, nullptr, false);
+  if (!parsed.is_discarded()) text = parsed.dump(2);
+  try {
+    std::optional<std::string> reference = writer(text);
+    if (reference) return {*reference, {}};
+  } catch (...) {
+  }
+  return {{}, "write_failed"};
 }
 
 // Upstream buildOuterText: notes, console and the primary body share the 64 KiB outer limit.
-std::string FitOuterText(const std::string& notes, const std::string& console,
-                         const std::string& body, bool truncatable) {
-  const std::string leading = JoinPresent({notes, console});
+OuterText BuildOuterText(const std::string& notes, const std::string& console,
+                         const std::string& header, const std::string& body, bool truncatable,
+                         const ReturnArtifactWriter& writer) {
+  const std::string leading = JoinPresent({notes, console, header});
   const std::string text = JoinPresent({leading, body});
-  if (text.size() <= kMaxOuterResultBytes) return text;
+  if (text.size() <= kMaxOuterResultBytes) return {text, false, false};
   if (!truncatable) return IncompleteOuterText(notes);
-  const std::string before = leading.empty() ? "" : leading + "\n";
-  const std::size_t total = body.size();
-  const std::size_t reserved = before.size() + 1 + ReturnTruncationNotice(total, total).size();
-  if (reserved > kMaxOuterResultBytes) return IncompleteOuterText(notes);
-  const std::string shown = TruncateUtf8(body, kMaxOuterResultBytes - reserved);
-  return before + shown + "\n" + ReturnTruncationNotice(shown.size(), total);
+  ReturnShortening shortening;
+  shortening.notes = notes;
+  shortening.before = leading.empty() ? std::string() : leading + "\n";
+  shortening.body = body;
+  // Room for the value: the limit minus the notes, console, the line break and the reserve.
+  const std::int64_t budget = static_cast<std::int64_t>(kMaxOuterResultBytes) -
+                              static_cast<std::int64_t>(shortening.before.size()) - 1 -
+                              kPtcReturnNoticeReserveBytes;
+  shortening.shortened = ShortenPtcReturnValue(body, budget);
+  OuterText placed = PlaceReturnValue(shortening, nullptr);
+  // Only a return value that was actually cut is saved, then the note names the artifact.
+  if (placed.truncated && writer) {
+    const PtcReturnSpill spill = SpillReturnValue(body, writer);
+    placed = PlaceReturnValue(shortening, &spill);
+  }
+  return placed;
 }
 
 // Upstream run-code-tool.ts: at most 200 code points per path; C0 controls are JSON-escaped.
@@ -220,15 +284,83 @@ std::string DroppedUndefinedNote(const json& final_message) {
   return note.str();
 }
 
+// Sub-call completions, handed from the threads that ran them to the host thread. Each push wakes
+// the poll loop through the wake pipe; the loop takes the whole batch.
+class ChildCompletions {
+ public:
+  struct Done {
+    std::string request_id;
+    agent_core::ToolExecutionMode mode = agent_core::ToolExecutionMode::kParallel;
+    agent_core::ToolResult result;
+    std::function<json(const agent_core::ToolResult&)> complete;
+  };
+
+  ChildCompletions(int wake_read, int wake_write) : wake_read_(wake_read), wake_write_(wake_write) {}
+
+  void Push(Done done) {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      done_.push_back(std::move(done));
+    }
+    const char byte = 1;
+    // Non-blocking: a full pipe already has a pending wake-up.
+    (void)write(wake_write_, &byte, 1);
+  }
+
+  std::vector<Done> Take() {
+    char drain[64];
+    while (read(wake_read_, drain, sizeof(drain)) > 0) {
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Done> taken;
+    taken.swap(done_);
+    return taken;
+  }
+
+ private:
+  int wake_read_;
+  int wake_write_;
+  std::mutex mutex_;
+  std::vector<Done> done_;
+};
+
+// Closes its two descriptors when it goes out of scope. Declared before the sub-call scheduler, so
+// the threads that write to the wake pipe are joined before it closes.
+class FdPair {
+ public:
+  FdPair() = default;
+  FdPair(const FdPair&) = delete;
+  FdPair& operator=(const FdPair&) = delete;
+  ~FdPair() {
+    for (int& fd : fds_) {
+      if (fd >= 0) close(fd);
+    }
+  }
+  int read() const { return fds_[0]; }
+  int write() const { return fds_[1]; }
+  bool Open(bool close_on_exec) {
+    if (pipe(fds_) != 0) return false;
+    for (int fd : fds_) {
+      fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+      if (close_on_exec) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    return true;
+  }
+
+ private:
+  int fds_[2] = {-1, -1};
+};
+
 class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool {
  public:
   RunCodeTool(std::filesystem::path workspace, std::vector<std::string> child_tool_names,
-              const std::atomic<bool>* cancel,
-              const std::optional<std::int64_t>* turn_deadline_ms)
+              const std::atomic<bool>* cancel, const std::optional<std::int64_t>* turn_deadline_ms,
+              ReturnArtifactWriter write_artifact)
       : workspace_(std::move(workspace)),
         child_tool_names_(std::move(child_tool_names)),
         cancel_(cancel),
-        turn_deadline_ms_(turn_deadline_ms) {
+        turn_deadline_ms_(turn_deadline_ms),
+        write_artifact_(std::move(write_artifact)) {
     std::vector<std::string> filtered_child_names;
     for (const std::string& name : child_tool_names_) {
       if (IsDirectOnlyTool(name)) {
@@ -281,7 +413,8 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
       return;
     }
     nested_executor_ = [this, executor = std::move(executor)](
-                           const std::string& name, const json& arguments) {
+                           const std::string& name,
+                           const json& arguments) -> agent_core::NestedCall {
       if (std::find(child_tool_names_.begin(), child_tool_names_.end(), name) ==
           child_tool_names_.end()) {
         return json::parse(ErrorResult("PTC_TOOL_NOT_FOUND",
@@ -332,6 +465,12 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
       ClosePair(node_to_host);
       return Failure("PTC_WORKER_ERROR", "Unable to create the PTC worker pipes.");
     }
+    FdPair wake;
+    if (!wake.Open(/*close_on_exec=*/true)) {
+      ClosePair(host_to_node);
+      ClosePair(node_to_host);
+      return Failure("PTC_WORKER_ERROR", "Unable to create the PTC wake pipe.");
+    }
 
     const pid_t pid = fork();
     if (pid < 0) {
@@ -371,65 +510,149 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
 
     const auto program_deadline = std::chrono::steady_clock::now() +
                                   std::chrono::milliseconds(wall_clock_ms);
-    auto deadline = program_deadline + std::chrono::seconds(5);
-    if (turn_deadline && *turn_deadline < deadline) deadline = *turn_deadline;
+    // Declared after the wake pipe: the scheduler joins its threads before either closes.
+    ChildCompletions completions(wake.read(), wake.write());
+    SubcallScheduler scheduler(kMaxConcurrentToolCalls);
+
     std::string buffered;
     std::string console;
     std::size_t console_bytes = 0;
     bool console_truncated = false;
     int child_calls = 0;
+    int outstanding = 0;  // accepted sub-calls whose completion has not been taken yet
+    bool program_ended = false;
+    bool cancel_requested = false;
+    bool incomplete = false;
     json final_message;
-    bool has_final_message = false;
     std::array<char, 8192> chunk{};
-    while (!has_final_message) {
+
+    // Ends the program with `failure`: the worker is killed, queued sub-calls are dropped, and the
+    // running ones finish on their own (their results are projected but no longer delivered).
+    const auto end_program = [&](json failure) {
+      if (!program_ended) {
+        final_message = std::move(failure);
+        program_ended = true;
+        kill(-pid, SIGKILL);
+      }
+      outstanding -= static_cast<int>(scheduler.Drop());
+    };
+    // Delivers a result to the worker while it still waits for one.
+    const auto answer = [&](const std::string& request_id, const json& child_result) {
+      if (program_ended) return;
+      std::string child_json = child_result.dump();
+      if (child_json.size() > kMaxBridgeMessageBytes) {
+        child_json = ErrorResult("PTC_RESULT_TOO_LARGE",
+                                 "PTC child result exceeds the 16 MiB bridge limit.", request_id);
+      }
+      if (!SendMessage(host_to_node[1], {{"type", "tool_result"},
+                                         {"requestId", request_id},
+                                         {"resultJson", child_json}})) {
+        end_program(json{{"type", "failed"},
+                         {"error", {{"code", "worker_error"},
+                                     {"message", "Unable to return a PTC child result."}}}});
+      }
+    };
+    // Stops the program when the Turn is cancelled or a deadline has passed (true when stopped).
+    const auto stop_if_due = [&]() -> bool {
+      if (program_ended) return true;
       if (cancel_ != nullptr && cancel_->load()) {
+        cancel_requested = true;
         SendMessage(host_to_node[1], {{"type", "stop"}, {"reason", "cancelled"}});
-        kill(-pid, SIGKILL);
-        final_message = {{"type", "failed"},
+        end_program(json{{"type", "failed"},
                          {"error", {{"code", "cancelled"},
-                                     {"message", "PTC execution was cancelled."}}}};
-        has_final_message = true;
-        break;
+                                     {"message", "PTC execution was cancelled."}}}});
+        return true;
       }
-      if (std::chrono::steady_clock::now() >= deadline) {
-        kill(-pid, SIGKILL);
-        final_message = {{"type", "failed"},
+      if (std::chrono::steady_clock::now() >= program_deadline ||
+          (turn_deadline && std::chrono::steady_clock::now() >= *turn_deadline)) {
+        end_program(json{{"type", "failed"},
                          {"error", {{"code", "wall_clock_exceeded"},
-                                     {"message", "PTC stopped: wall_clock_exceeded."}}}};
-        has_final_message = true;
-        break;
+                                     {"message", "PTC exceeded its wall-clock limit."}}}});
+        return true;
       }
-      pollfd descriptor{node_to_host[0], POLLIN | POLLHUP, 0};
-      const int ready = poll(&descriptor, 1, 100);
+      return false;
+    };
+    // Starts one accepted sub-call: the child runs on a scheduler thread, its completion comes back.
+    const auto dispatch = [&](const std::string& request_id, const std::string& name,
+                              agent_core::NestedCall call) {
+      if (call.settled) {
+        answer(request_id, *call.settled);
+        return;
+      }
+      if (!call.execute) {
+        answer(request_id, json::parse(ErrorResult("PTC_TOOL_EXECUTION_FAILED",
+                                                   "Child tool execution failed.", request_id)));
+        return;
+      }
+      ++outstanding;
+      const agent_core::ToolExecutionMode mode = call.mode;
+      scheduler.Submit(mode, [request_id, name, call = std::move(call), &completions, mode]() {
+        ChildCompletions::Done done;
+        done.request_id = request_id;
+        done.mode = mode;
+        try {
+          done.result = call.execute();
+        } catch (const std::exception& error) {
+          done.result = {name, error.what(), true, false, "PTC_TOOL_EXECUTION_FAILED"};
+        } catch (...) {
+          done.result = {name, "Child tool execution failed.", true, false,
+                         "PTC_TOOL_EXECUTION_FAILED"};
+        }
+        done.complete = std::move(call.complete);
+        completions.Push(std::move(done));
+      });
+    };
+
+    for (;;) {
+      // Finished children, on the host thread: projection, hooks and events, then the worker's answer.
+      for (ChildCompletions::Done& done : completions.Take()) {
+        scheduler.Finished(done.mode);
+        --outstanding;
+        if (cancel_requested) continue;
+        const json child_result =
+            done.complete ? done.complete(done.result)
+                          : json::parse(ErrorResult("PTC_TOOL_FAILED", done.result.text,
+                                                    done.request_id));
+        answer(done.request_id, child_result);
+      }
+      if (program_ended && outstanding == 0) break;
+
+      if (program_ended) {
+        pollfd wake_only{wake.read(), POLLIN, 0};
+        poll(&wake_only, 1, 100);
+        continue;
+      }
+      if (stop_if_due()) continue;
+
+      pollfd descriptors[2] = {{node_to_host[0], POLLIN | POLLHUP, 0},
+                               {wake.read(), POLLIN, 0}};
+      const int ready = poll(descriptors, 2, 100);
       if (ready < 0 && errno == EINTR) continue;
       if (ready < 0) {
-        kill(-pid, SIGKILL);
-        final_message = {{"type", "failed"},
+        end_program(json{{"type", "failed"},
                          {"error", {{"code", "worker_error"},
-                                     {"message", "Failed while waiting for the PTC worker."}}}};
-        has_final_message = true;
-        break;
+                                     {"message", "Failed while waiting for the PTC worker."}}}});
+        continue;
       }
-      if (ready == 0) continue;
+      if (descriptors[0].revents == 0) continue;
+
       const ssize_t bytes = read(node_to_host[0], chunk.data(), chunk.size());
       if (bytes < 0 && errno == EINTR) continue;
       if (bytes <= 0) {
-        final_message = {{"type", "failed"},
+        end_program(json{{"type", "failed"},
                          {"error", {{"code", "worker_exit"},
-                                     {"message", "The PTC worker exited before returning a result."}}}};
-        has_final_message = true;
-        break;
+                                     {"message", "The PTC worker exited before returning a result."}}}});
+        continue;
       }
       buffered.append(chunk.data(), static_cast<std::size_t>(bytes));
       for (;;) {
+        if (program_ended) break;
         const std::size_t newline = buffered.find('\n');
         if (newline == std::string::npos && buffered.size() <= kMaxBridgeMessageBytes) break;
         if (newline == std::string::npos || newline > kMaxBridgeMessageBytes) {
-          kill(-pid, SIGKILL);
-          final_message = {{"type", "failed"},
+          end_program(json{{"type", "failed"},
                            {"error", {{"code", "PTC_BRIDGE_LIMIT_EXCEEDED"},
-                                       {"message", "PTC worker message exceeds the bridge limit."}}}};
-          has_final_message = true;
+                                       {"message", "PTC worker message exceeds the bridge limit."}}}});
           break;
         }
         std::string line = buffered.substr(0, newline);
@@ -437,9 +660,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
         json event = json::parse(line, nullptr, false);
         if (!event.is_object()) continue;
         const std::string type = event.value("type", std::string());
-        if (type == "ready") {
-          continue;
-        }
+        if (type == "ready") continue;
         if (type == "console") {
           const std::string text = event.value("text", std::string());
           const std::size_t remaining = kMaxConsoleBytes - console_bytes;
@@ -453,105 +674,66 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
           const std::string request_id = event.value("requestId", std::string());
           const std::string name = event.value("name", std::string());
           const std::string args_json = event.value("argsJson", std::string());
-          if (cancel_ != nullptr && cancel_->load()) {
-            kill(-pid, SIGKILL);
-            final_message = {{"type", "failed"},
-                             {"error", {{"code", "cancelled"},
-                                         {"message", "PTC execution was cancelled."}}}};
-            has_final_message = true;
-            break;
-          }
-          const auto before_child = std::chrono::steady_clock::now();
-          if (before_child >= program_deadline ||
-              (turn_deadline && before_child >= *turn_deadline)) {
-            kill(-pid, SIGKILL);
-            final_message = {{"type", "failed"},
-                             {"error", {{"code", "wall_clock_exceeded"},
-                                         {"message", "PTC stopped: wall_clock_exceeded."}}}};
-            has_final_message = true;
-            break;
-          }
-          json child_result;
+          if (stop_if_due()) break;
           if (++child_calls > kMaxToolCalls) {
-            child_result = json::parse(ErrorResult(
-                "PTC_TOOL_CALL_LIMIT_EXCEEDED",
-                "PTC refused this call after reaching the " + std::to_string(kMaxToolCalls) +
-                    "-call limit; it was not executed.",
-                request_id));
-          } else if (args_json.size() > kMaxBridgeMessageBytes) {
-            kill(-pid, SIGKILL);
-            final_message = {{"type", "failed"},
+            answer(request_id, json::parse(ErrorResult(
+                                   "PTC_TOOL_CALL_LIMIT_EXCEEDED",
+                                   "PTC refused this call after reaching the " +
+                                       std::to_string(kMaxToolCalls) +
+                                       "-call limit; it was not executed.",
+                                   request_id)));
+            continue;
+          }
+          if (args_json.size() > kMaxBridgeMessageBytes) {
+            end_program(json{{"type", "failed"},
                              {"error", {{"code", "PTC_BRIDGE_LIMIT_EXCEEDED"},
-                                         {"message", "PTC child arguments exceed the bridge limit."}}}};
-            has_final_message = true;
-            break;
-          } else if (std::find(child_tool_names_.begin(), child_tool_names_.end(), name) ==
-                     child_tool_names_.end()) {
-            child_result = json::parse(ErrorResult("PTC_TOOL_NOT_FOUND",
-                                                    "Tool is not available to PTC: " + name,
-                                                    request_id));
-          } else {
-            const json child_args = json::parse(args_json, nullptr, false);
-            if (!child_args.is_object()) {
-              child_result = json::parse(ErrorResult("PTC_ARGUMENT_VALIDATION_FAILED",
-                                                      "PTC tool arguments must be a JSON object.",
-                                                      request_id));
-            } else {
-              try {
-                child_result = nested_executor_(name, child_args);
-              } catch (const std::exception& error) {
-                child_result = json::parse(ErrorResult("PTC_TOOL_EXECUTION_FAILED", error.what(),
-                                                        request_id));
-              } catch (...) {
-                child_result = json::parse(ErrorResult("PTC_TOOL_EXECUTION_FAILED",
-                                                        "Child tool execution failed.", request_id));
-              }
-            }
-          }
-          if (cancel_ != nullptr && cancel_->load()) {
-            kill(-pid, SIGKILL);
-            final_message = {{"type", "failed"},
-                             {"error", {{"code", "cancelled"},
-                                         {"message", "PTC execution was cancelled."}}}};
-            has_final_message = true;
+                                         {"message", "PTC child arguments exceed the bridge limit."}}}});
             break;
           }
-          const auto after_child = std::chrono::steady_clock::now();
-          if (after_child >= program_deadline || (turn_deadline && after_child >= *turn_deadline)) {
-            kill(-pid, SIGKILL);
-            final_message = {{"type", "failed"},
-                             {"error", {{"code", "wall_clock_exceeded"},
-                                         {"message", "PTC stopped: wall_clock_exceeded."}}}};
-            has_final_message = true;
-            break;
+          if (std::find(child_tool_names_.begin(), child_tool_names_.end(), name) ==
+              child_tool_names_.end()) {
+            answer(request_id, json::parse(ErrorResult("PTC_TOOL_NOT_FOUND",
+                                                       "Tool is not available to PTC: " + name,
+                                                       request_id)));
+            continue;
           }
-          std::string child_json = child_result.dump();
-          if (child_json.size() > kMaxBridgeMessageBytes) {
-            child_json = ErrorResult("PTC_RESULT_TOO_LARGE",
-                                     "PTC child result exceeds the 16 MiB bridge limit.",
-                                     request_id);
+          const json child_args = json::parse(args_json, nullptr, false);
+          if (!child_args.is_object()) {
+            answer(request_id, json::parse(ErrorResult("PTC_ARGUMENT_VALIDATION_FAILED",
+                                                       "PTC tool arguments must be a JSON object.",
+                                                       request_id)));
+            continue;
           }
-          if (!SendMessage(host_to_node[1], {{"type", "tool_result"},
-                                             {"requestId", request_id},
-                                             {"resultJson", child_json}})) {
-            kill(-pid, SIGKILL);
-            final_message = {{"type", "failed"},
-                             {"error", {{"code", "worker_error"},
-                                         {"message", "Unable to return a PTC child result."}}}};
-            has_final_message = true;
-            break;
+          agent_core::NestedCall call;
+          try {
+            call = nested_executor_(name, child_args);
+          } catch (const std::exception& error) {
+            answer(request_id,
+                   json::parse(ErrorResult("PTC_TOOL_EXECUTION_FAILED", error.what(), request_id)));
+            continue;
+          } catch (...) {
+            answer(request_id, json::parse(ErrorResult("PTC_TOOL_EXECUTION_FAILED",
+                                                       "Child tool execution failed.", request_id)));
+            continue;
           }
+          dispatch(request_id, name, std::move(call));
           continue;
         }
         if (type == "completed" || type == "failed") {
           final_message = std::move(event);
-          has_final_message = true;
+          if (type == "completed") {
+            // Sub-calls the program did not await may still be running: the result says so.
+            incomplete = outstanding > 0;
+            program_ended = true;
+          } else {
+            end_program(final_message);
+          }
           break;
         }
       }
     }
 
-    if (!has_final_message) {
+    if (final_message.is_null()) {
       final_message = {{"type", "failed"},
                        {"error", {{"code", "worker_error"},
                                    {"message", "The PTC worker failed without a result."}}}};
@@ -576,9 +758,16 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
       const bool has_value = final_message.contains("valueJson");
       const std::string body =
           has_value ? final_message.value("valueJson", std::string()) : "No return value.";
-      return {definition_.name,
-              FitOuterText(DroppedUndefinedNote(final_message), console_block, body, has_value),
-              false, false, {}};
+      // Upstream result.incomplete: the header names the sub-calls the program did not await.
+      const std::string header =
+          incomplete ? "<ptc_error code=\"PTC_INCOMPLETE\">run_code returned before every child "
+                       "call settled. Do not assume incomplete child operations succeeded.</ptc_error>"
+                     : std::string();
+      const OuterText outer = BuildOuterText(DroppedUndefinedNote(final_message), console_block,
+                                             header, body, has_value, write_artifact_);
+      const bool is_error = incomplete || outer.incomplete;
+      return {definition_.name, outer.text, is_error, false,
+              incomplete ? std::string("PTC_INCOMPLETE") : std::string()};
     }
     const json error = final_message.value("error", json::object());
     const std::string failure_code = error.value("code", "worker_error");
@@ -587,8 +776,8 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
                                     : error.value("message", "PTC execution failed.");
     const std::string body =
         "<ptc_error code=\"" + failure_code + "\">" + message + "</ptc_error>";
-    return {definition_.name, FitOuterText("", console_block, body, false), true, false,
-            failure_code};
+    const OuterText outer = BuildOuterText("", console_block, "", body, false, nullptr);
+    return {definition_.name, outer.text, true, false, failure_code};
   }
 
  private:
@@ -627,18 +816,29 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
   std::vector<std::string> direct_only_names_;
   const std::atomic<bool>* cancel_ = nullptr;
   const std::optional<std::int64_t>* turn_deadline_ms_ = nullptr;
+  ReturnArtifactWriter write_artifact_;
   agent_core::NestedToolExecutor nested_executor_;
   agent_core::ToolDefinition definition_;
 };
 
 }  // namespace
 
+bool IsPtcDirectOnlyToolName(const std::string& name) { return IsDirectOnlyTool(name); }
+
+void HideChildToolsForPtc(agent_core::ToolRegistry& tools) {
+  for (agent_core::Tool* tool : tools.All()) {
+    const std::string& name = tool->Definition().name;
+    if (name == "run_code" || IsDirectOnlyTool(name)) continue;
+    tools.SetModelVisibility(name, false);
+  }
+}
+
 std::unique_ptr<agent_core::Tool> MakeRunCodeTool(
     std::filesystem::path workspace, std::vector<std::string> child_tool_names,
-    const std::atomic<bool>* cancel,
-    const std::optional<std::int64_t>* turn_deadline_ms) {
+    const std::atomic<bool>* cancel, const std::optional<std::int64_t>* turn_deadline_ms,
+    ReturnArtifactWriter write_artifact) {
   return std::make_unique<RunCodeTool>(std::move(workspace), std::move(child_tool_names), cancel,
-                                       turn_deadline_ms);
+                                       turn_deadline_ms, std::move(write_artifact));
 }
 
 }  // namespace mcode::agent_tools

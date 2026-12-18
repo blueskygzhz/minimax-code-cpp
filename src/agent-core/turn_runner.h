@@ -12,6 +12,7 @@
 #include <functional>
 #include <optional>
 #include <random>
+#include <set>
 #include <string>
 
 #include "agent-extension/api.h"
@@ -47,6 +48,17 @@ struct TurnOptions {
   const std::atomic<bool>* cancel = nullptr;  // user cancellation (SIGINT/SIGTERM)
   std::optional<std::int64_t> deadline_ms;   // absolute epoch ms of the run timeout
   ToolAuthorizer authorize;                  // permission gate; empty allows everything
+  // PTC: run_code children hidden from the model. A direct call of one still runs as the native
+  // tool, with its arguments restored to the schema; the last such call of a reply gets the
+  // direct-call reminder (RenderDirectCallReminder).
+  std::set<std::string> ptc_hidden_tools;
+  // Tool Search: a deferred tool is hidden from the model's list, and a direct call of one is
+  // refused. `resolve_gateway` maps an `mcp_invoke` call to its deferred target (name and
+  // arguments); the target then goes through authorization and the hooks as a direct call would.
+  // Returning nullopt leaves the call to the gateway tool, which reports why it did not resolve.
+  std::set<std::string> deferred_tools;
+  std::function<std::optional<agent_runtime::ToolCallBlock>(const agent_runtime::ToolCallBlock&)>
+      resolve_gateway;
   const agent_modules::plugin_hooks::Coordinator* hooks = nullptr;
   // Extension hooks (packages/agent-extension): tool interception, step/turn
   // boundaries, before/after LLM call and the prepared-call report.

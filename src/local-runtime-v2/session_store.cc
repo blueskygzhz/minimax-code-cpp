@@ -207,6 +207,7 @@ SessionPaths SessionStore::PathsFor(const protocol::SessionMetadata& metadata) c
   paths.snapshot = paths.dir / "snapshot.json";
   paths.ledger = paths.dir / "ledger.jsonl";
   paths.display = paths.dir / "display.jsonl";
+  paths.usage = paths.dir / "usage.jsonl";
   paths.reports = paths.dir / "reports";
   return paths;
 }
@@ -587,6 +588,24 @@ bool ReadArchive(const fs::path& archive_path, json& archive,
   return true;
 }
 
+// The archive files of a compaction directory, in name order: `<compaction id>.json`. The
+// generation marker and the frozen request reports (`env-<id>.json`) are not archives.
+std::vector<fs::path> ArchiveFiles(const fs::path& archive_dir) {
+  std::vector<fs::path> files;
+  std::error_code ec;
+  if (!fs::is_directory(archive_dir, ec)) return files;
+  for (const fs::directory_entry& entry : fs::directory_iterator(archive_dir, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (entry.path().extension() != ".json" || name == "generation.json" ||
+        name.rfind("env-", 0) == 0 || !entry.is_regular_file(ec)) {
+      continue;
+    }
+    files.push_back(entry.path());
+  }
+  std::sort(files.begin(), files.end());
+  return files;
+}
+
 }  // namespace
 
 bool SessionStore::ReplaceLedger(const protocol::SessionMetadata& metadata,
@@ -691,6 +710,27 @@ std::optional<HistoryGenerationMarker> SessionStore::ActiveMarker(
   return marker;
 }
 
+bool SessionStore::HasArchive(const protocol::SessionMetadata& metadata) const {
+  return !ArchiveFiles(PathsFor(metadata).dir / "compactions").empty();
+}
+
+bool SessionStore::LoadArchives(const protocol::SessionMetadata& metadata,
+                                std::vector<ArchivedCompaction>& out, std::string& error) const {
+  out.clear();
+  for (const fs::path& file : ArchiveFiles(PathsFor(metadata).dir / "compactions")) {
+    json archive;
+    ArchivedCompaction item;
+    if (!ReadArchive(file, archive, item.records, error)) return false;
+    item.compaction_id = archive["compactionId"].get<std::string>();
+    item.generation = archive["generation"].get<std::int64_t>();
+    out.push_back(std::move(item));
+  }
+  std::sort(out.begin(), out.end(), [](const ArchivedCompaction& a, const ArchivedCompaction& b) {
+    return a.generation < b.generation;
+  });
+  return true;
+}
+
 bool SessionStore::VerifyLineage(const protocol::SessionMetadata& metadata,
                                  std::string& error) const {
   const SessionPaths paths = PathsFor(metadata);
@@ -777,6 +817,35 @@ bool SessionStore::AppendDisplay(const protocol::SessionMetadata& metadata,
            {"text", text},
            {"timestampMs", agent_runtime::NowMillis()}},
       error);
+}
+
+bool SessionStore::AppendUsage(const protocol::SessionMetadata& metadata,
+                               const TurnUsageRecord& record, std::string& error) {
+  const SessionPaths paths = PathsFor(metadata);
+  json value = UsageToJson(record.usage);
+  value["turnId"] = record.turn_id;
+  value["sessionId"] = metadata.session_id;
+  value["role"] = record.role;
+  value["model"] = record.model;
+  value["timestampMs"] = agent_runtime::NowMillis();
+  return shared::AppendJsonLine(paths.usage, value, error);
+}
+
+bool SessionStore::LoadUsage(const protocol::SessionMetadata& metadata,
+                             std::vector<TurnUsageRecord>& out, std::string& error) const {
+  out.clear();
+  std::vector<json> lines;
+  if (!shared::ReadJsonLinesStrict(PathsFor(metadata).usage, lines, error)) return false;
+  for (const json& line : lines) {
+    if (!line.is_object()) continue;
+    TurnUsageRecord record;
+    record.turn_id = line.value("turnId", std::string());
+    record.role = line.value("role", std::string());
+    record.model = line.value("model", std::string());
+    record.usage = UsageFromJson(line);
+    out.push_back(std::move(record));
+  }
+  return true;
 }
 
 }  // namespace mcode::app

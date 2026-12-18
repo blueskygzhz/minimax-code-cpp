@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 
 #include "acp/json_rpc.h"
+#include "agent-modules/bunny/assignment_store.h"
 #include "agent-modules/goal/store.h"
 #include "agent-modules/subagent/runtime.h"
 #include "agent-modules/subagent/types.h"
@@ -73,6 +74,12 @@ class Server {
 
   // Serves until the client closes stdin or `cancel` fires. Returns 0 normally.
   int Serve(std::istream& in, std::ostream& out, const std::atomic<bool>* cancel);
+
+  // The host's Session factory for bunny assignments. Each call creates a task Session under the
+  // assigner through the same path as the delegation runtime (CreateDelegatedSession), so the id it
+  // returns is a Session SessionStore can load. Failures come back as an empty id with `error` set.
+  // The factory captures this Server, so it must not outlive it.
+  agent_modules::bunny::AssignmentStore::CreateSessionFn AssignmentSessionFactory();
 
  private:
   struct SessionState {
@@ -174,6 +181,12 @@ class Server {
   // Runs one child agent's Turn on the caller's (child) thread.
   agent_modules::subagent::ChildOutcome RunDelegatedTurn(
       const agent_modules::subagent::ChildSpec& spec);
+  // Sets the child's model to task model > config subagentModel (worker role) > the parent's
+  // model, and records the choice in the child's Session metadata before its Turn runs.
+  void ApplyChildModel(const agent_modules::subagent::ChildSpec& spec, SessionState& child);
+  // Token totals of `root_session_id`'s delegation tree, from each Session's usage.jsonl.
+  agent_modules::subagent::DelegationTokens DelegationTokensOf(
+      const std::string& root_session_id) const;
   // The host's live status for a Session whose Turn this process is running.
   std::optional<agent_modules::subagent::AgentStatus> LiveDelegationStatus(
       const std::string& session_id) const;

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <thread>
 
+#include "config/config.h"
 #include "shared/strings.h"
 
 namespace mcode::agent_modules::subagent {
@@ -367,11 +368,22 @@ class TaskToolImpl : public agent_core::Tool {
       result.is_error = true;
       return result;
     }
+    // An explicit model must be an exact "<provider>/<model>" key; the child is not created
+    // for an unusable one (the reference fails the task instead of guessing).
+    const std::string requested_model =
+        shared::Trim(RequireString(input.value("model", nlohmann::json())));
+    if (!requested_model.empty() && !config::IsSourceQualifiedModel(requested_model)) {
+      result.text = TaskError("", "", "INVALID_MODEL",
+                              "model must be an exact <provider>/<model> key: " + requested_model,
+                              false);
+      result.is_error = true;
+      return result;
+    }
 
     std::string error;
     std::string error_code;
-    const std::string session_id =
-        runtime_->Spawn(parent_session_id_, description, prompt, target.name, error, &error_code);
+    const std::string session_id = runtime_->Spawn(parent_session_id_, description, prompt,
+                                                   target.name, error, &error_code, requested_model);
     if (session_id.empty()) {
       result.text = TaskError("", "", error_code, error, false);
       result.is_error = true;

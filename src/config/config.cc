@@ -213,6 +213,14 @@ bool ApplyDocument(const json& document, const fs::path& source, Config& config,
   if (document.contains("model") && document["model"].is_string()) {
     config.model = document["model"].get<std::string>();
   }
+  if (document.contains("subagentModel") && document["subagentModel"].is_string()) {
+    const std::string subagent_model = shared::Trim(document["subagentModel"].get<std::string>());
+    if (!subagent_model.empty() && !IsSourceQualifiedModel(subagent_model)) {
+      error = source.string() + ": subagentModel must be \"<provider>/<model>\"";
+      return false;
+    }
+    config.subagent_model = subagent_model;
+  }
   if (document.contains("compaction") && document["compaction"].is_object()) {
     const json& compaction = document["compaction"];
     if (compaction.contains("requestShape") && compaction["requestShape"].is_string()) {
@@ -246,10 +254,27 @@ bool ApplyDocument(const json& document, const fs::path& source, Config& config,
   if (document.contains("hooks")) ApplyHooks(document["hooks"], config);
   if (document.contains("mcpServers")) ApplyMcpServers(document["mcpServers"], config);
   if (document.contains("acpAgents")) ApplyAcpAgents(document["acpAgents"], config);
+  if (document.contains("mcpToolSearch") && document["mcpToolSearch"].is_object()) {
+    const json& search = document["mcpToolSearch"];
+    Config::McpToolSearch& out = config.mcp_tool_search;
+    out.enabled = search.value("enabled", out.enabled);
+    if (search.contains("thresholdPct") && search["thresholdPct"].is_number()) {
+      out.threshold_pct = search["thresholdPct"].get<double>();
+    }
+    out.min_defer_count = search.value("minDeferCount", out.min_defer_count);
+    out.top_k_default = search.value("topKDefault", out.top_k_default);
+    out.top_k_max = search.value("topKMax", out.top_k_max);
+  }
   return true;
 }
 
 }  // namespace
+
+bool IsSourceQualifiedModel(const std::string& text) {
+  const std::size_t slash = text.find('/');
+  if (slash == std::string::npos || slash == 0 || slash + 1 >= text.size()) return false;
+  return true;
+}
 
 Config DefaultConfig() {
   Config config;

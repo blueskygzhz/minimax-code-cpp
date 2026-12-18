@@ -27,6 +27,8 @@ struct DelegationRuntime::Record {
   std::string task_id;
   // The briefing the child runs. Not part of the reported member.
   std::string prompt;
+  // The task call's model, handed to the host with every run of this child.
+  std::string requested_model;
   std::string final_text;
   mutable std::mutex mutex;
   mutable std::condition_variable settled;
@@ -109,7 +111,7 @@ AgentStatus DelegationRuntime::StatusOf(const Record& record) const {
 std::string DelegationRuntime::Spawn(const std::string& parent_session_id,
                                      const std::string& description, const std::string& prompt,
                                      const std::string& agent_name, std::string& error,
-                                     std::string* error_code) {
+                                     std::string* error_code, const std::string& requested_model) {
   auto fail = [&](const char* code, const std::string& message) {
     if (error_code) *error_code = code;
     error = message;
@@ -141,6 +143,7 @@ std::string DelegationRuntime::Spawn(const std::string& parent_session_id,
   record->member.created_at_ms = agent_runtime::NowMillis();
   record->member.updated_at_ms = record->member.created_at_ms;
   record->prompt = prompt;
+  record->requested_model = requested_model;
   record->task_id = NewTaskId();
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -162,6 +165,7 @@ void DelegationRuntime::RunChild(const std::shared_ptr<Record>& record) {
     spec.description = record->member.task;
     spec.agent_name = record->member.agent_name;
     spec.prompt = record->prompt;
+    spec.requested_model = record->requested_model;
     if (record->stop_requested) {
       record->member.status = AgentStatus::kStopped;
       record->done = true;

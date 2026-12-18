@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -47,8 +48,31 @@ class Tool {
   virtual ToolResult Execute(const nlohmann::json& arguments) = 0;
 };
 
-using NestedToolExecutor =
-    std::function<nlohmann::json(const std::string&, const nlohmann::json&)>;
+// Upstream repairRuntimeToolInput, for the top-level properties of a schema. A run_code child
+// called directly is not declared in the request, so the model types its arguments without the
+// schema: numbers and booleans arrive as strings and arrays as {"item": [...]}.
+nlohmann::json RepairToolArguments(const nlohmann::json& schema, const nlohmann::json& arguments);
+
+// Upstream renderDirectCallReminder: the reminder that follows the last direct call of a PTC
+// reply, naming every run_code child it called. Empty when `names` is empty.
+std::string RenderDirectCallReminder(const std::vector<std::string>& names);
+
+// One child call of a nested tool (upstream PtcSubcallScheduler task), as the host decides it.
+//
+// `settled` is set when the call is decided on the host thread and no child runs: not found,
+// refused, blocked, or a test double. Otherwise `execute` runs the child, possibly on a worker
+// thread, so it may touch only the child tool and its own arguments; `complete` then runs on the
+// host thread with that result, for the after-tool hooks, the events and the projection.
+struct NestedCall {
+  NestedCall() = default;
+  NestedCall(nlohmann::json value) : settled(std::move(value)) {}  // NOLINT: settled results
+  std::optional<nlohmann::json> settled;
+  ToolExecutionMode mode = ToolExecutionMode::kParallel;
+  std::function<ToolResult()> execute;
+  std::function<nlohmann::json(const ToolResult&)> complete;
+};
+
+using NestedToolExecutor = std::function<NestedCall(const std::string&, const nlohmann::json&)>;
 
 class NestedTool {
  public:
@@ -61,6 +85,8 @@ class ToolRegistry {
   void Add(std::unique_ptr<Tool> tool);
   void SetModelVisibility(const std::string& name, bool visible);
   void SetAllModelVisibility(bool visible);
+  // Orders the tools by name, the order Specs() lists them in.
+  void SortByName();
   Tool* Find(const std::string& name) const;
   std::vector<Tool*> All() const;
   std::vector<agent_runtime::ToolSpec> Specs() const;

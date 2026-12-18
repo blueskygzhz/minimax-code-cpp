@@ -1,5 +1,7 @@
 #include "agent-tools/builtin_tools.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -26,10 +28,11 @@ constexpr std::int64_t kMaxTimeoutMs = 300000;
 class BashTool : public agent_core::Tool {
  public:
   BashTool(fs::path workspace, background_task::Manager* background,
-           std::string session_id)
+           std::string session_id, const std::atomic<bool>* cancel)
       : workspace_(std::move(workspace)),
         background_(background),
-        session_id_(std::move(session_id)) {
+        session_id_(std::move(session_id)),
+        cancel_(cancel) {
     definition_.name = "bash";
     definition_.execution_mode = agent_core::ToolExecutionMode::kSequential;
     definition_.description =
@@ -105,9 +108,15 @@ class BashTool : public agent_core::Tool {
 
     std::string output;
     bool timed_out = false;
+    bool cancelled = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     char buffer[4096];
     while (true) {
+      // A cancelled Turn (or run_code) stops the command at the next slice, not at its timeout.
+      if (cancel_ != nullptr && cancel_->load()) {
+        cancelled = true;
+        break;
+      }
       const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
           deadline - std::chrono::steady_clock::now());
       if (remaining.count() <= 0) {
@@ -115,12 +124,10 @@ class BashTool : public agent_core::Tool {
         break;
       }
       pollfd entry{pipe_fds[0], POLLIN, 0};
-      const int ready = poll(&entry, 1, static_cast<int>(remaining.count()));
+      const int slice = static_cast<int>(std::min<std::int64_t>(remaining.count(), 100));
+      const int ready = poll(&entry, 1, slice);
       if (ready < 0 && errno == EINTR) continue;
-      if (ready == 0) {
-        timed_out = true;
-        break;
-      }
+      if (ready == 0) continue;
       const ssize_t n = read(pipe_fds[0], buffer, sizeof(buffer));
       if (n <= 0) break;
       if (output.size() < kMaxCaptureBytes) {
@@ -128,7 +135,7 @@ class BashTool : public agent_core::Tool {
       }
     }
 
-    if (timed_out) kill(-pid, SIGKILL);
+    if (timed_out || cancelled) kill(-pid, SIGKILL);
     close(pipe_fds[0]);
 
     int status = 0;
@@ -138,6 +145,9 @@ class BashTool : public agent_core::Tool {
     std::string text = shown.text;
     if (shown.truncated) text = "[Output truncated: showing the last lines]\n" + text;
 
+    if (cancelled) {
+      return {definition_.name, "Command was cancelled.", true, false, "CANCELLED"};
+    }
     if (timed_out) {
       text += (text.empty() ? "" : "\n") + std::string("Command timed out after ") +
               std::to_string(timeout_ms) + "ms";
@@ -156,6 +166,7 @@ class BashTool : public agent_core::Tool {
   fs::path workspace_;
   background_task::Manager* background_ = nullptr;
   std::string session_id_;
+  const std::atomic<bool>* cancel_ = nullptr;
   agent_core::ToolDefinition definition_;
 };
 
@@ -163,8 +174,10 @@ class BashTool : public agent_core::Tool {
 
 std::unique_ptr<agent_core::Tool> MakeBashTool(fs::path workspace,
                                                 background_task::Manager* background,
-                                                std::string session_id) {
-  return std::make_unique<BashTool>(std::move(workspace), background, std::move(session_id));
+                                                std::string session_id,
+                                                const std::atomic<bool>* cancel) {
+  return std::make_unique<BashTool>(std::move(workspace), background, std::move(session_id),
+                                    cancel);
 }
 
 }  // namespace mcode::agent_tools

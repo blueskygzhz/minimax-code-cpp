@@ -38,6 +38,8 @@ struct ChildSpec {
   std::string description;
   std::string prompt;
   std::string agent_name;
+  // The `model` the task call named ("provider/model"), or empty when it named none.
+  std::string requested_model;
 };
 
 // How a child run settled. The status is already the reportable one.
@@ -88,10 +90,11 @@ class DelegationRuntime {
 
   // Launches one child Agent and returns its Session id. The run continues in
   // the background; `error_code` (optional) carries SUBAGENT_CONCURRENCY_LIMIT or
-  // TASK_SPAWN_FAILED when the id is empty.
+  // TASK_SPAWN_FAILED when the id is empty. `requested_model` (optional) is the
+  // task call's `model`, handed to the host through ChildSpec.
   std::string Spawn(const std::string& parent_session_id, const std::string& description,
                     const std::string& prompt, const std::string& agent_name, std::string& error,
-                    std::string* error_code = nullptr);
+                    std::string* error_code = nullptr, const std::string& requested_model = "");
 
   // Continues a child with `text`. An idle child starts a new Turn under a new
   // task id; a running child joins the Turn in flight. `mode` is "activated" or

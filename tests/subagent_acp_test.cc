@@ -39,13 +39,13 @@ AssistantMessage Reply(const std::string& text) {
 
 // The `task` call a parent Turn makes to spawn one child.
 AssistantMessage TaskCall(const std::string& description, const std::string& prompt,
-                          const std::string& agent_name) {
+                          const std::string& agent_name, const std::string& model = "") {
+  nlohmann::json arguments{{"description", description},
+                           {"prompt", prompt},
+                           {"agent_name", agent_name}};
+  if (!model.empty()) arguments["model"] = model;
   AssistantMessage message;
-  message.content.push_back(
-      ToolCallBlock{"t1", "task",
-                    nlohmann::json{{"description", description},
-                                   {"prompt", prompt},
-                                   {"agent_name", agent_name}}});
+  message.content.push_back(ToolCallBlock{"t1", "task", arguments});
   message.stop_reason = StopReason::kToolUse;
   return message;
 }
@@ -72,18 +72,35 @@ class Gate {
   bool open_ = false;
 };
 
+// One model call the scripted provider served: the Turn's latest user text and the model
+// it was called with ("provider/id").
+struct ModelCall {
+  std::string prompt;
+  std::string model;
+};
+
+// A reply that reports `input` + `output` tokens, the total the Turn accounts for.
+AssistantMessage WithUsage(AssistantMessage message, std::int64_t input, std::int64_t output) {
+  message.usage.input = input;
+  message.usage.output = output;
+  message.usage.total_tokens = input + output;
+  return message;
+}
+
 class ScriptedProvider : public agent_runtime::Provider {
  public:
   ScriptedProvider(std::shared_ptr<std::deque<AssistantMessage>> script,
                    std::shared_ptr<std::atomic<bool>> child_started, std::shared_ptr<Gate> gate,
-                   std::shared_ptr<std::mutex> script_mutex, std::string gate_prefix)
+                   std::shared_ptr<std::mutex> script_mutex, std::string gate_prefix,
+                   std::shared_ptr<std::vector<ModelCall>> calls)
       : script_(std::move(script)),
         child_started_(std::move(child_started)),
         gate_(std::move(gate)),
         script_mutex_(std::move(script_mutex)),
-        gate_prefix_(std::move(gate_prefix)) {}
+        gate_prefix_(std::move(gate_prefix)),
+        calls_(std::move(calls)) {}
 
-  AssistantMessage Stream(const agent_runtime::ModelConfig&,
+  AssistantMessage Stream(const agent_runtime::ModelConfig& model,
                           const agent_runtime::Context& context,
                           const agent_runtime::StreamCallbacks& callbacks) override {
     std::string last_user;
@@ -91,6 +108,10 @@ class ScriptedProvider : public agent_runtime::Provider {
       if (const auto* user = std::get_if<agent_runtime::UserMessage>(&message)) {
         last_user = user->text;
       }
+    }
+    {
+      std::lock_guard<std::mutex> lock(*script_mutex_);
+      calls_->push_back(ModelCall{last_user, model.provider_id + "/" + model.id});
     }
     // Only the child the test names is held open, so the tree is live when the
     // test reads it. The prefix also matches "grandchild work", so the nested
@@ -118,6 +139,7 @@ class ScriptedProvider : public agent_runtime::Provider {
   std::shared_ptr<Gate> gate_;
   std::shared_ptr<std::mutex> script_mutex_;
   std::string gate_prefix_;
+  std::shared_ptr<std::vector<ModelCall>> calls_;
 };
 
 // An input stream a test writes to: a request can arrive while an earlier
@@ -262,6 +284,7 @@ class DelegationAcpTest : public ::testing::Test {
     script_ = std::make_shared<std::deque<AssistantMessage>>(replies.begin(), replies.end());
     child_started_ = std::make_shared<std::atomic<bool>>(false);
     gate_ = gate ? std::make_shared<Gate>() : nullptr;
+    calls_ = std::make_shared<std::vector<ModelCall>>();
   }
 
   ServerOptions Options() const {
@@ -272,12 +295,23 @@ class DelegationAcpTest : public ::testing::Test {
     const auto gate = gate_;
     const auto script_mutex = script_mutex_;
     const std::string prefix = gate_prefix_;
-    options.provider_factory = [script, started, gate, script_mutex, prefix](
+    const auto calls = calls_;
+    options.provider_factory = [script, started, gate, script_mutex, prefix, calls](
                                    agent_runtime::Api) {
       return std::unique_ptr<agent_runtime::Provider>(
-          new ScriptedProvider(script, started, gate, script_mutex, prefix));
+          new ScriptedProvider(script, started, gate, script_mutex, prefix, calls));
     };
     return options;
+  }
+
+  // The model each call of `prompt_prefix` was served with, in call order.
+  std::vector<std::string> ModelsFor(const std::string& prompt_prefix) {
+    std::lock_guard<std::mutex> lock(*script_mutex_);
+    std::vector<std::string> models;
+    for (const ModelCall& call : *calls_) {
+      if (call.prompt.rfind(prompt_prefix, 0) == 0) models.push_back(call.model);
+    }
+    return models;
   }
 
   std::vector<nlohmann::json> Serve(const std::vector<std::string>& requests) {
@@ -340,6 +374,7 @@ class DelegationAcpTest : public ::testing::Test {
   std::shared_ptr<std::atomic<bool>> child_started_;
   std::shared_ptr<Gate> gate_;
   std::shared_ptr<std::mutex> script_mutex_;
+  std::shared_ptr<std::vector<ModelCall>> calls_ = std::make_shared<std::vector<ModelCall>>();
   // Which child Turn the gate holds open: the parent's own child by default.
   std::string gate_prefix_ = "child work";
 };
@@ -693,6 +728,137 @@ TEST_F(DelegationAcpTest, StopCascadesThroughALiveNestedTree) {
   EXPECT_TRUE(all_stopped) << "a stopped member never reported its outcome";
 
   serving.Join();
+}
+
+// --- subagent model resolution (task model > subagentModel > parent) and token accounting ---
+
+TEST_F(DelegationAcpTest, AWorkerChildRunsTheConfiguredSubagentModel) {
+  config_.model = "minimax/MiniMax-M4";
+  config_.subagent_model = "minimax/MiniMax-M3.1-Flash";
+  UseScriptedReplies({TaskCall("find the tests", "child work: find the tests", "worker"),
+                      Reply("found 12 test files"), Reply("parent done")});
+  const std::string session_id = StartSession();
+  ASSERT_FALSE(session_id.empty());
+
+  const nlohmann::json done =
+      Response(Serve({R"({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":")" +
+                      session_id + R"(","prompt":[{"type":"text","text":"delegate this"}]}})"}),
+               3);
+  ASSERT_TRUE(done.contains("result")) << done.dump();
+
+  // The child's Turn called the subagentModel; the parent kept its own model.
+  EXPECT_EQ(ModelsFor("child work"), std::vector<std::string>{"minimax/MiniMax-M3.1-Flash"});
+  EXPECT_EQ(ModelsFor("delegate this"), std::vector<std::string>({"minimax/MiniMax-M4",
+                                                                  "minimax/MiniMax-M4"}));
+
+  // The choice is written into the child's Session metadata.
+  const nlohmann::json snapshot =
+      Response(Serve({DelegationLine("delegation/get", session_id, "", 4)}), 4)["result"]["snapshot"];
+  ASSERT_EQ(snapshot["members"].size(), 1u) << snapshot.dump();
+  const std::string child = snapshot["members"][0]["sessionId"].get<std::string>();
+  protocol::SessionMetadata metadata;
+  std::string error;
+  ASSERT_TRUE(store_->Load(child, metadata, error)) << error;
+  EXPECT_EQ(metadata.model.provider_id, "minimax");
+  EXPECT_EQ(metadata.model.model_id, "MiniMax-M3.1-Flash");
+  EXPECT_EQ(metadata.model_source, "subagentModel");
+  EXPECT_EQ(metadata.subagent_role, "worker");
+}
+
+TEST_F(DelegationAcpTest, ATaskModelOverridesTheSubagentModel) {
+  config_.model = "minimax/MiniMax-M4";
+  config_.subagent_model = "minimax/MiniMax-M3.1-Flash";
+  UseScriptedReplies({TaskCall("find the tests", "child work: find the tests", "worker",
+                               "minimax/MiniMax-M3"),
+                      Reply("found 12 test files"), Reply("parent done")});
+  const std::string session_id = StartSession();
+  ASSERT_FALSE(session_id.empty());
+
+  const nlohmann::json done =
+      Response(Serve({R"({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":")" +
+                      session_id + R"(","prompt":[{"type":"text","text":"delegate this"}]}})"}),
+               3);
+  ASSERT_TRUE(done.contains("result")) << done.dump();
+  EXPECT_EQ(ModelsFor("child work"), std::vector<std::string>{"minimax/MiniMax-M3"});
+
+  const nlohmann::json snapshot =
+      Response(Serve({DelegationLine("delegation/get", session_id, "", 4)}), 4)["result"]["snapshot"];
+  ASSERT_EQ(snapshot["members"].size(), 1u) << snapshot.dump();
+  protocol::SessionMetadata metadata;
+  std::string error;
+  ASSERT_TRUE(store_->Load(snapshot["members"][0]["sessionId"].get<std::string>(), metadata, error))
+      << error;
+  EXPECT_EQ(metadata.model.model_id, "MiniMax-M3");
+  EXPECT_EQ(metadata.model_source, "task");
+}
+
+TEST_F(DelegationAcpTest, WithoutASubagentModelTheChildInheritsTheParentModel) {
+  config_.model = "minimax/MiniMax-M4";
+  UseScriptedReplies({TaskCall("find the tests", "child work: find the tests", "worker"),
+                      Reply("found 12 test files"), Reply("parent done")});
+  const std::string session_id = StartSession();
+  ASSERT_FALSE(session_id.empty());
+
+  const nlohmann::json done =
+      Response(Serve({R"({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":")" +
+                      session_id + R"(","prompt":[{"type":"text","text":"delegate this"}]}})"}),
+               3);
+  ASSERT_TRUE(done.contains("result")) << done.dump();
+  EXPECT_EQ(ModelsFor("child work"), std::vector<std::string>{"minimax/MiniMax-M4"});
+
+  const nlohmann::json snapshot =
+      Response(Serve({DelegationLine("delegation/get", session_id, "", 4)}), 4)["result"]["snapshot"];
+  ASSERT_EQ(snapshot["members"].size(), 1u) << snapshot.dump();
+  protocol::SessionMetadata metadata;
+  std::string error;
+  ASSERT_TRUE(store_->Load(snapshot["members"][0]["sessionId"].get<std::string>(), metadata, error))
+      << error;
+  EXPECT_EQ(metadata.model_source, "parent");
+  EXPECT_EQ(metadata.subagent_role, "worker");
+}
+
+TEST_F(DelegationAcpTest, ATreeReportsCoordinatorAndWorkerTokens) {
+  // The parent's two model calls total 100 tokens; the child's one call totals 300.
+  UseScriptedReplies({WithUsage(TaskCall("find the tests", "child work: find the tests", "worker"),
+                                30, 10),
+                      WithUsage(Reply("found 12 test files"), 250, 50),
+                      WithUsage(Reply("parent done"), 50, 10)});
+  const std::string session_id = StartSession();
+  ASSERT_FALSE(session_id.empty());
+
+  const nlohmann::json done =
+      Response(Serve({R"({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":")" +
+                      session_id + R"(","prompt":[{"type":"text","text":"delegate this"}]}})"}),
+               3);
+  ASSERT_TRUE(done.contains("result")) << done.dump();
+
+  const nlohmann::json snapshot =
+      Response(Serve({DelegationLine("delegation/get", session_id, "", 4)}), 4)["result"]["snapshot"];
+  ASSERT_TRUE(snapshot.contains("tokens")) << snapshot.dump();
+  EXPECT_EQ(snapshot["tokens"]["coordinatorTokens"], 100);
+  EXPECT_EQ(snapshot["tokens"]["workerTokens"], 300);
+  EXPECT_NEAR(snapshot["tokens"]["workerShare"].get<double>(), 0.75, 0.005);
+
+  // Each Session keeps its own usage record with its role.
+  protocol::SessionMetadata root;
+  std::string error;
+  ASSERT_TRUE(store_->Load(session_id, root, error)) << error;
+  std::vector<app::TurnUsageRecord> root_turns;
+  ASSERT_TRUE(store_->LoadUsage(root, root_turns, error)) << error;
+  ASSERT_EQ(root_turns.size(), 1u);
+  EXPECT_EQ(root_turns[0].role, "coordinator");
+  EXPECT_EQ(root_turns[0].usage.total_tokens, 100);
+
+  const std::string child = snapshot["members"][0]["sessionId"].get<std::string>();
+  protocol::SessionMetadata child_metadata;
+  ASSERT_TRUE(store_->Load(child, child_metadata, error)) << error;
+  std::vector<app::TurnUsageRecord> child_turns;
+  ASSERT_TRUE(store_->LoadUsage(child_metadata, child_turns, error)) << error;
+  ASSERT_EQ(child_turns.size(), 1u);
+  EXPECT_EQ(child_turns[0].role, "worker");
+  EXPECT_EQ(child_turns[0].usage.input, 250);
+  EXPECT_EQ(child_turns[0].usage.output, 50);
+  EXPECT_EQ(child_turns[0].usage.total_tokens, 300);
 }
 
 }  // namespace

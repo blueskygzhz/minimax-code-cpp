@@ -166,4 +166,50 @@ EntryWindow SliceEntries(const std::vector<std::string>& ids, std::size_t limit,
   return window;
 }
 
+std::string RoleOf(const std::string& agent_name) {
+  if (agent_name == "explore" || agent_name == "worker" || agent_name == "verifier") {
+    return agent_name;
+  }
+  return "other";
+}
+
+const char* ModelSourceName(ModelSource source) {
+  switch (source) {
+    case ModelSource::kTask:
+      return "task";
+    case ModelSource::kSubagentModel:
+      return "subagentModel";
+    case ModelSource::kParent:
+      return "parent";
+  }
+  return "parent";
+}
+
+ChildModelChoice ChooseChildModel(const std::string& role, const std::string& task_model,
+                                  const std::string& subagent_model,
+                                  const std::string& parent_model) {
+  if (!task_model.empty()) return {task_model, ModelSource::kTask};
+  if (role == "worker" && !subagent_model.empty()) {
+    return {subagent_model, ModelSource::kSubagentModel};
+  }
+  return {parent_model, ModelSource::kParent};
+}
+
+DelegationTokens SummarizeDelegationTokens(const std::vector<TokenUsageRecord>& records) {
+  DelegationTokens summary;
+  for (const TokenUsageRecord& record : records) {
+    if (record.role == "worker") {
+      summary.worker_tokens += record.tokens;
+    } else if (record.role == "coordinator") {
+      summary.coordinator_tokens += record.tokens;
+    }
+  }
+  const std::int64_t total = summary.coordinator_tokens + summary.worker_tokens;
+  if (total > 0) {
+    summary.worker_share =
+        static_cast<double>(summary.worker_tokens) / static_cast<double>(total);
+  }
+  return summary;
+}
+
 }  // namespace mcode::agent_modules::subagent

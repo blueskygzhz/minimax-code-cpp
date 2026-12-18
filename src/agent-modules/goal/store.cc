@@ -1,6 +1,7 @@
 #include "agent-modules/goal/store.h"
 
 #include <fstream>
+#include <mutex>
 #include <system_error>
 
 #include <nlohmann/json.hpp>
@@ -12,6 +13,13 @@ namespace mcode::agent_modules::goal {
 namespace fs = std::filesystem;
 
 namespace {
+
+// Every Store of the process reads and rewrites the same goals.json (the ACP server and the Turn
+// service each hold one), so each public operation holds this lock for its read-modify-write.
+std::mutex& FileMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
 
 nlohmann::json ToJson(const Goal& goal) {
   return nlohmann::json{{"goalId", goal.goal_id},
@@ -92,6 +100,7 @@ bool Store::Save(const std::map<std::string, Goal>& goals, std::string& error) c
 }
 
 bool Store::Get(const std::string& session_id, Goal& out, std::string& error) const {
+  std::lock_guard<std::mutex> lock(FileMutex());
   std::map<std::string, Goal> goals;
   if (!Load(goals, error)) return false;
   auto it = goals.find(session_id);
@@ -101,6 +110,7 @@ bool Store::Get(const std::string& session_id, Goal& out, std::string& error) co
 }
 
 bool Store::Put(const Goal& goal, std::string& error) {
+  std::lock_guard<std::mutex> lock(FileMutex());
   std::map<std::string, Goal> goals;
   if (!Load(goals, error)) return false;
   goals[goal.session_id] = goal;
@@ -110,6 +120,7 @@ bool Store::Put(const Goal& goal, std::string& error) {
 bool Store::Create(const std::string& session_id, const std::string& objective,
                    std::int64_t token_budget, Goal& out, std::string& error_code,
                    std::string& error) {
+  std::lock_guard<std::mutex> lock(FileMutex());
   std::map<std::string, Goal> goals;
   if (!Load(goals, error)) return false;
   auto it = goals.find(session_id);
@@ -136,6 +147,7 @@ bool Store::Create(const std::string& session_id, const std::string& objective,
 
 bool Store::Apply(const std::string& session_id, Action action, std::int64_t token_delta,
                   Goal& out, std::string& error_code, std::string& error) {
+  std::lock_guard<std::mutex> lock(FileMutex());
   std::map<std::string, Goal> goals;
   if (!Load(goals, error)) return false;
   auto it = goals.find(session_id);
@@ -151,6 +163,7 @@ bool Store::Apply(const std::string& session_id, Action action, std::int64_t tok
 }
 
 bool Store::Clear(const std::string& session_id, std::string& error) {
+  std::lock_guard<std::mutex> lock(FileMutex());
   std::map<std::string, Goal> goals;
   if (!Load(goals, error)) return false;
   goals.erase(session_id);

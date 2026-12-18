@@ -347,5 +347,59 @@ TEST(SubagentRuntimeTest, TheDefaultConcurrencyLimitIsTheReferenceFour) {
   EXPECT_EQ(runtime.ConcurrencyLimit(), 4);
 }
 
+TEST(DelegationModelTest, TheTaskModelWinsThenTheWorkerSubagentModelThenTheParent) {
+  const std::string parent = "minimax/MiniMax-M4";
+  const std::string flash = "minimax/MiniMax-M3.1-Flash";
+  const std::string other = "minimax/MiniMax-M3";
+
+  // No task model, a configured subagentModel: the worker child runs it.
+  ChildModelChoice choice = ChooseChildModel("worker", "", flash, parent);
+  EXPECT_EQ(choice.model, flash);
+  EXPECT_EQ(choice.source, ModelSource::kSubagentModel);
+
+  // The task names a model: it wins over the configuration.
+  choice = ChooseChildModel("worker", other, flash, parent);
+  EXPECT_EQ(choice.model, other);
+  EXPECT_EQ(choice.source, ModelSource::kTask);
+
+  // Neither: the parent's model.
+  choice = ChooseChildModel("worker", "", "", parent);
+  EXPECT_EQ(choice.model, parent);
+  EXPECT_EQ(choice.source, ModelSource::kParent);
+
+  // subagentModel applies to the worker role only; explore and verifier keep the parent.
+  EXPECT_EQ(ChooseChildModel("explore", "", flash, parent).model, parent);
+  EXPECT_EQ(ChooseChildModel("verifier", "", flash, parent).model, parent);
+  EXPECT_EQ(ChooseChildModel("explore", "", flash, parent).source, ModelSource::kParent);
+  // An explicit task model still applies to any role.
+  EXPECT_EQ(ChooseChildModel("explore", other, flash, parent).model, other);
+}
+
+TEST(DelegationModelTest, RoleFollowsTheAgentNameTheTaskNamed) {
+  EXPECT_EQ(RoleOf("worker"), "worker");
+  EXPECT_EQ(RoleOf("explore"), "explore");
+  EXPECT_EQ(RoleOf("verifier"), "verifier");
+  EXPECT_EQ(RoleOf("main"), "other");
+  EXPECT_EQ(RoleOf("mavis"), "other");
+  EXPECT_STREQ(ModelSourceName(ModelSource::kSubagentModel), "subagentModel");
+}
+
+TEST(DelegationUsageTest, CoordinatorAndWorkerTokensAndTheWorkerShare) {
+  // Parent 100 tokens, child 300 tokens: the worker carries 0.75 of the tree.
+  const DelegationTokens tokens = SummarizeDelegationTokens(
+      {{"coordinator", 100}, {"worker", 300}});
+  EXPECT_EQ(tokens.coordinator_tokens, 100);
+  EXPECT_EQ(tokens.worker_tokens, 300);
+  EXPECT_NEAR(tokens.worker_share, 0.75, 0.005);
+
+  // Several Turns add up; a tree with no tokens has no share.
+  const DelegationTokens summed = SummarizeDelegationTokens(
+      {{"coordinator", 40}, {"coordinator", 60}, {"worker", 100}, {"worker", 200}});
+  EXPECT_EQ(summed.coordinator_tokens, 100);
+  EXPECT_EQ(summed.worker_tokens, 300);
+  EXPECT_NEAR(summed.worker_share, 0.75, 0.005);
+  EXPECT_DOUBLE_EQ(SummarizeDelegationTokens({}).worker_share, 0.0);
+}
+
 }  // namespace
 }  // namespace mcode::agent_modules::subagent

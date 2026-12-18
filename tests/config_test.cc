@@ -145,6 +145,53 @@ TEST_F(ConfigTest, ParsesBetaPtcFlag) {
   EXPECT_FALSE(config.ptc_enabled);
 }
 
+TEST_F(ConfigTest, ParsesSubagentModel) {
+  const fs::path path = root_ / "config.yaml";
+  Config config;
+  std::string error;
+  // Unset: worker children keep the parent's model.
+  std::ofstream(path) << "model: minimax/MiniMax-M4\n";
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_TRUE(config.subagent_model.empty());
+
+  std::ofstream(path) << "model: minimax/MiniMax-M4\n"
+                         "subagentModel: minimax/MiniMax-M3.1-Flash\n";
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_EQ(config.model, "minimax/MiniMax-M4");
+  EXPECT_EQ(config.subagent_model, "minimax/MiniMax-M3.1-Flash");
+
+  // A value that is not "<provider>/<model>" is a config error, not a silent default.
+  std::ofstream(path) << "subagentModel: MiniMax-M3.1-Flash\n";
+  EXPECT_FALSE(LoadConfigFile(path, config, error));
+  EXPECT_NE(error.find("subagentModel"), std::string::npos) << error;
+}
+
+TEST_F(ConfigTest, ParsesMcpToolSearchSettings) {
+  const fs::path path = root_ / "config.yaml";
+  std::ofstream(path) << "mcpToolSearch:\n  enabled: false\n  thresholdPct: 0.2\n"
+                         "  minDeferCount: 3\n  topKDefault: 7\n  topKMax: 9\n";
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_FALSE(config.mcp_tool_search.enabled);
+  ASSERT_TRUE(config.mcp_tool_search.threshold_pct.has_value());
+  EXPECT_DOUBLE_EQ(*config.mcp_tool_search.threshold_pct, 0.2);
+  EXPECT_EQ(config.mcp_tool_search.min_defer_count, 3);
+  EXPECT_EQ(config.mcp_tool_search.top_k_default, 7);
+  EXPECT_EQ(config.mcp_tool_search.top_k_max, 9);
+}
+
+TEST_F(ConfigTest, McpToolSearchDefaultsWhenUnset) {
+  const fs::path path = root_ / "config.yaml";
+  std::ofstream(path) << "model: minimax/MiniMax-M3\n";
+  Config config;
+  std::string error;
+  ASSERT_TRUE(LoadConfigFile(path, config, error)) << error;
+  EXPECT_TRUE(config.mcp_tool_search.enabled);
+  EXPECT_FALSE(config.mcp_tool_search.threshold_pct.has_value());
+  EXPECT_EQ(config.mcp_tool_search.min_defer_count, 1);
+}
+
 TEST_F(ConfigTest, RejectsInvalidIndentation) {
   nlohmann::json document;
   std::string error;

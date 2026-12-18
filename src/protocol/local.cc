@@ -122,6 +122,8 @@ nlohmann::json SessionMetadataToJson(const SessionMetadata& metadata) {
   if (!metadata.parent_session_id.empty()) {
     result["parentSessionId"] = metadata.parent_session_id;
   }
+  if (!metadata.model_source.empty()) result["modelSource"] = metadata.model_source;
+  if (!metadata.subagent_role.empty()) result["subagentRole"] = metadata.subagent_role;
   return result;
 }
 
@@ -158,6 +160,8 @@ bool SessionMetadataFromJson(const nlohmann::json& value, SessionMetadata& out,
   out.created_at_ms = value.value("createdAtMs", std::int64_t{0});
   out.updated_at_ms = value.value("updatedAtMs", std::int64_t{0});
   out.parent_session_id = value.value("parentSessionId", std::string());
+  out.model_source = value.value("modelSource", std::string());
+  out.subagent_role = value.value("subagentRole", std::string());
   return true;
 }
 

@@ -121,6 +121,10 @@ struct SessionMetadata {
   std::int64_t updated_at_ms = 0;
   // Set for Sessions an ACP fork or side question created.
   std::string parent_session_id;
+  // Delegated child Sessions only: where the child's model came from ("task", "subagentModel",
+  // "parent") and the child's role ("explore", "worker", "verifier", "other"). Empty elsewhere.
+  std::string model_source;
+  std::string subagent_role;
 };
 
 nlohmann::json SessionMetadataToJson(const SessionMetadata& metadata);
