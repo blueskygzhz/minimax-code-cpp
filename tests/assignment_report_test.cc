@@ -1,3 +1,4 @@
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <memory>
@@ -84,12 +85,13 @@ class AssignmentReportTest : public ::testing::Test {
   fs::path state_file() const { return root_ / "reports" / "state.json"; }
 
   // A service over the current store, delivering into `recorder`.
-  void OpenService(Recorder& recorder) {
+  void OpenService(Recorder& recorder, RetryPolicy retry = RetryPolicy()) {
     service_ = std::make_unique<AssignmentReportService>(
         *store_, state_file(),
         [&recorder](const std::string& assigner, const std::string& text) {
           return recorder.Deliver(assigner, text);
-        });
+        },
+        std::move(retry));
   }
 
   // Dispatches a task of `assigner` and starts it; returns its assignment id.
@@ -218,13 +220,17 @@ TEST_F(AssignmentReportTest, FinalTextOfExactlyTheLimitIsNotMarked) {
 TEST_F(AssignmentReportTest, FailedDeliveryKeepsReportAwaitingAndFlushDeliversOnce) {
   Recorder recorder;
   recorder.accept = false;
-  OpenService(recorder);
+  // Five retries, none paused for real: the refused completion event makes six attempts.
+  RetryPolicy instant;
+  instant.pauses.assign(5, std::chrono::milliseconds(0));
+  instant.pause = [](std::chrono::milliseconds) {};
+  OpenService(recorder, instant);
 
   const std::string task = StartTask(kParent, "flaky delivery");
   Finish(task, AssignmentState::kCompleted);
   Report(task);
 
-  ASSERT_EQ(recorder.calls.size(), 1u);
+  ASSERT_EQ(recorder.calls.size(), 6u);
   EXPECT_EQ(recorder.Accepted(), 0u);
   EXPECT_EQ(service_->AwaitingCount(kParent), 1u);
   EXPECT_FALSE(service_->IsSettled(task));

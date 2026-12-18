@@ -13,8 +13,10 @@
 //     reports wait (awaiting) until SetCoordinatorBusy(id, false). An idle coordinator gets its
 //     reports at once. Delivery joins every awaiting report of the coordinator into one combined
 //     text and hands it to the injected DeliverFn; a true return settles them.
-//   - A false return from DeliverFn leaves them awaiting. Flush() and the next
-//     SetCoordinatorBusy(id, false) retry them. Flush skips coordinators that are busy.
+//   - A false return from DeliverFn is retried under the retry policy by the completion event
+//     (OnAssignmentFinished and its repeats). If it is still refused, the reports stay awaiting and
+//     a warning names them. Flush() and the next SetCoordinatorBusy(id, false) make one attempt
+//     each. Flush skips coordinators that are busy.
 //   - OnAssignmentFinishedWithRetry retries OnAssignmentFinished under the retry policy while it
 //     returns false. That is idempotent: the duplicate check is by assignment_id, so a retry after
 //     a stored report only tries the delivery again and never adds a second entry.
@@ -24,8 +26,9 @@
 //     If the file cannot be read, the service refuses every change (STORAGE_ERROR) and touches
 //     nothing.
 //
-// Every operation holds this service's mutex. DeliverFn runs without it, so it may call back into
-// the service (for example SetCoordinatorBusy when it starts a coordinator Turn).
+// Every operation holds this service's mutex. DeliverFn runs without it, and so does every pause
+// between delivery attempts, so DeliverFn may call back into the service (for example
+// SetCoordinatorBusy when it starts a coordinator Turn).
 
 #include <cstddef>
 #include <filesystem>
@@ -63,9 +66,10 @@ class AssignmentReportService {
   // INVALID_ARGUMENT in any other state and with NOT_FOUND for an unknown id. An assignment with
   // report_back false gets no report and the call succeeds. Otherwise the report joins its
   // coordinator's batch, unless it is already there (then nothing is added). Delivery is then
-  // attempted when the coordinator is idle. A delivery that fails is not an error of this call; the
-  // report stays awaiting. Returns false only when the state cannot be stored, and then the report
-  // is not added.
+  // attempted when the coordinator is idle. A refused delivery is retried under the retry policy;
+  // if the last attempt is refused too, the report stays awaiting and a warning is written. That is
+  // not an error of this call. Returns false only when the state cannot be stored, and then the
+  // report is not added.
   bool OnAssignmentFinished(const std::string& assignment_id, const std::string& final_text,
                             shared::Error& error);
 
@@ -100,8 +104,10 @@ class AssignmentReportService {
     bool settled = false;
   };
 
-  // Requires mutex_ (held by `lock`); releases it around deliver_.
-  void DeliverLocked(std::unique_lock<std::mutex>& lock, const std::string& assigner_session_id);
+  // Requires mutex_ (held by `lock`); releases it around deliver_ and around each pause. With
+  // retry_refused, a refused delivery is retried under retry_ before the reports stay awaiting.
+  void DeliverLocked(std::unique_lock<std::mutex>& lock, std::string assigner_session_id,
+                     bool retry_refused);
   // Writes every entry to state_file_. Requires mutex_.
   bool SaveLocked(std::string& error) const;
   // Reads state_file_ into entries_. Sets usable_ to false on any problem. Requires mutex_.

@@ -31,6 +31,12 @@ std::unique_ptr<agent_core::Tool> MakeRunCodeTool(
     ReturnArtifactWriter write_artifact = nullptr, PtcClockMs now_ms = nullptr,
     PtcStoreHandle store = nullptr, std::vector<std::filesystem::path> script_roots = {});
 
+// Gives a run_code tool the definitions of its listed children, so its description carries the
+// reference's SDK block (renderPtcToolSdk). A child without a definition in `children` is listed by
+// name only. `run_code` must be a tool from MakeRunCodeTool; other tools are left unchanged.
+void SetRunCodeChildSchemas(agent_core::Tool& run_code,
+                            const std::vector<agent_core::ToolDefinition>& children);
+
 // Upstream PTC_DIRECT_ONLY_TOOL_NAMES: these stay top-level under PTC and run_code cannot call them.
 bool IsPtcDirectOnlyToolName(const std::string& name);
 

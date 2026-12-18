@@ -14,17 +14,20 @@
 //   - Occupancy and queue places are read from the store's records, which change only after their
 //     ledger line and record.json are written. A failed start therefore leaves the counts equal to
 //     what is on disk.
-//   - Restart: a running record that no run of this process holds is a leftover of a process that
-//     stopped; its run thread is gone. The constructor moves it to failed with state_reason
-//     "interrupted by restart", frees its slot, records a warning and lists it in
-//     InterruptedOnStart() so the host can report it to its assigner. Occupancy is then rebuilt from
-//     the records. If more than N tasks are running, they keep running and a warning is recorded;
-//     nothing queued starts until fewer than N hold a slot.
-//   - Live runs: a task is held from the moment its running state is on disk (a start, or a
-//     Transition to running) until it moves out of running through this queue, or until FinishRun
-//     gives up on it. The held set is per process, so a second queue in the same process (a new
-//     Server over the same directory, for example) keeps the tasks this process still runs. This
-//     assumes one process per assignments directory, as the store's process-wide lock does.
+//   - Restart: a running or waiting_* record that no run of this process holds is a leftover of a
+//     process that stopped; its run thread is gone. The constructor moves it to failed with
+//     state_reason "interrupted by restart", frees its slot if it held one, records a warning and
+//     lists it in InterruptedOnStart() so the host can report it to its assigner. Occupancy is then
+//     rebuilt from the records. If more than N tasks are running, they keep running and a warning
+//     is recorded; nothing queued starts until fewer than N hold a slot.
+//   - Live runs: the set of tasks whose run thread this process still has. A task enters it when
+//     its running state is on disk (a start, or a Transition to running), and stays in it while it
+//     waits (waiting_*), since the thread is still here. It leaves it only when it ends: a Transition
+//     to completed, failed or cancelled through this queue, or FinishRun giving up on it. Slots are
+//     counted from the records' states, never from this set. The set is per process, so a second
+//     queue in the same process (a new Server over the same directory, for example) keeps the tasks
+//     this process still runs. This assumes one process per assignments directory, as the store's
+//     process-wide lock does.
 //   - A waiting task that resumes (waiting_* -> running) is not an admission and is not refused
 //     when the slots are full, as upstream does; it can take the count above N, as a restart can.
 //   - Queued tasks start only through the queue: Transition refuses queued -> running.
@@ -71,8 +74,8 @@ class AssignmentQueue {
   using StartFn = std::function<void(const AssignmentRecord& started)>;
 
   // `store` must outlive the queue. Throws std::invalid_argument when max_active is below 1.
-  // The constructor first ends the leftovers: each running task that no run of this process holds
-  // is moved to failed with kInterruptedByRestart, and a warning names it. It then rebuilds
+  // The constructor first ends the leftovers: each running or waiting task that no run of this
+  // process holds is moved to failed with kInterruptedByRestart, and a warning names it. It then rebuilds
   // occupancy from the store, warns when more than max_active tasks are running, and starts queued
   // tasks if slots are free. `on_start` (optional) is called for every start, including the ones
   // made by the constructor. `retry` sets the schedule of FinishRun's retries.

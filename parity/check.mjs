@@ -383,6 +383,33 @@ if (!buildOk) {
     run.status === 0 ? 'assignment Turns use subagentModel; coordinator keeps its model; both tasks complete and report' : 'see the failing tests');
 }
 
+// S31: interrupted assignments are reported to their assigner once; a real SIGKILLed process is recovered (P17 closure, part 1).
+if (!buildOk) {
+  record('S31', 'interrupted assignments: notice and real crash recovery (P17)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentCrash*:AssignmentReliability*:AssignmentDriver*');
+  record('S31', 'interrupted assignments: notice and real crash recovery (P17)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'SIGKILLed child leaves a running task; restart marks failed and reports once to the assigner' : 'see the failing tests');
+}
+
+// S32: waiting assignments release their slot, resume after approval, and a waiting leftover is interrupted after a SIGKILL (P17 closure, part 2).
+if (!buildOk) {
+  record('S32', 'waiting_approval slot release and waiting crash recovery (P17)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentWait*');
+  record('S32', 'waiting_approval slot release and waiting crash recovery (P17)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'suspended task frees its slot; approval resumes it; SIGKILLed waiting task interrupted; live waiting thread kept' : 'see the failing tests');
+}
+
+// S33: a refused report delivery is retried within a bounded schedule and is delivered exactly once (P17 closure, part 3).
+if (!buildOk) {
+  record('S33', 'report delivery retry (P17)', 'SKIP', 'build failed');
+} else {
+  const run = gtest('AssignmentDeliver*');
+  record('S33', 'report delivery retry (P17)', run.status === 0 ? 'PASS' : 'FAIL',
+    run.status === 0 ? 'refused twice then accepted: delivered once and settled; refused forever: awaiting with warning; settled never re-delivered' : 'see the failing tests');
+}
+
 // Plan status: open items are reported, and fail only under --strict.
 const plan = readPlan();
 const open = plan.filter((item) => item.status !== 'aligned');

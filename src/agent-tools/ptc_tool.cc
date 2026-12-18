@@ -2,6 +2,7 @@
 
 #include "agent-tools/ptc_batch_clock.h"
 #include "agent-tools/ptc_return_value.h"
+#include "agent-tools/ptc_sdk.h"
 #include "agent-tools/ptc_scheduler.h"
 #include "agent-tools/ptc_script.h"
 #include "agent-tools/ptc_store.h"
@@ -547,25 +548,7 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
     child_tool_names_ = std::move(filtered_child_names);
     definition_.name = "run_code";
     definition_.execution_mode = agent_core::ToolExecutionMode::kSequential;
-    std::ostringstream description;
-    description << "Run an asynchronous JavaScript function body in an isolated QuickJS-WASM "
-                   "worker. Call available tools with await tools.<name>(args).\n\n"
-                   "Available child tools: ";
-    for (std::size_t i = 0; i < child_tool_names_.size(); ++i) {
-      if (i != 0) description << ", ";
-      description << child_tool_names_[i];
-    }
-    description << ".\nUse console.log/info/warn/error/debug to report text. The program has no "
-                   "filesystem, process, network, require, fetch, or timer APIs. It returns JSON "
-                   "data; undefined returns no value. JavaScript source length is not capped. "
-                   "Execution limits: 64 MiB heap, 1,000 ms guest compute, 120,000 ms default "
-                   "wall clock (maximum 3,600,000 ms), and 100 child calls.";
-    if (store_) description << " " << kStoreHint;
-    if (!script_roots_.empty()) {
-      description << " await import(path) loads a .js or .mjs file from an allowed script "
-                     "directory; each import is recorded in the result.";
-    }
-    definition_.description = description.str();
+    definition_.description = BuildDescription();
     definition_.schema = {
         {"type", "object"},
         {"properties",
@@ -576,6 +559,21 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
                                           "and is capped at 3600000."}}}}},
         {"required", json::array({"code", "description"})},
         {"additionalProperties", false}};
+  }
+
+  // Gives the listed children their definitions, so the description carries their SDK block.
+  void SetChildSchemas(const std::vector<agent_core::ToolDefinition>& definitions) {
+    child_schemas_.clear();
+    for (const agent_core::ToolDefinition& definition : definitions) {
+      if (std::find(child_tool_names_.begin(), child_tool_names_.end(), definition.name) ==
+          child_tool_names_.end()) {
+        continue;
+      }
+      child_schemas_[definition.name] =
+          PtcSdkTool{definition.name, definition.description,
+                     nlohmann::ordered_json(definition.schema)};
+    }
+    definition_.description = BuildDescription();
   }
 
   const agent_core::ToolDefinition& Definition() const override { return definition_; }
@@ -1164,6 +1162,38 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
   }
 
  private:
+  // The run_code description: the child catalog and its SDK block, then the execution notes.
+  std::string BuildDescription() const {
+    std::ostringstream description;
+    description << "Run an asynchronous JavaScript function body in an isolated QuickJS-WASM "
+                   "worker. Call available tools with await tools.<name>(args).\n\n"
+                   "Available child tools: ";
+    for (std::size_t i = 0; i < child_tool_names_.size(); ++i) {
+      if (i != 0) description << ", ";
+      description << child_tool_names_[i];
+    }
+    description << ".\n";
+    std::vector<PtcSdkTool> sdk_tools;
+    for (const std::string& name : child_tool_names_) {
+      const auto found = child_schemas_.find(name);
+      if (found != child_schemas_.end()) sdk_tools.push_back(found->second);
+    }
+    if (!sdk_tools.empty()) {
+      description << RenderPtcToolSdk(sdk_tools) << "\n";
+    }
+    description << "Use console.log/info/warn/error/debug to report text. The program has no "
+                   "filesystem, process, network, require, fetch, or timer APIs. It returns JSON "
+                   "data; undefined returns no value. JavaScript source length is not capped. "
+                   "Execution limits: 64 MiB heap, 1,000 ms guest compute, 120,000 ms default "
+                   "wall clock (maximum 3,600,000 ms), and 100 child calls.";
+    if (store_) description << " " << kStoreHint;
+    if (!script_roots_.empty()) {
+      description << " await import(path) loads a .js or .mjs file from an allowed script "
+                     "directory; each import is recorded in the result.";
+    }
+    return description.str();
+  }
+
   // Clears the active program's clock, channel and admissions when its Execute returns.
   struct ActiveProgramScope {
     explicit ActiveProgramScope(RunCodeTool& tool) : tool_(tool) {}
@@ -1238,6 +1268,8 @@ class RunCodeTool final : public agent_core::Tool, public agent_core::NestedTool
 
   std::filesystem::path workspace_;
   std::vector<std::string> child_tool_names_;
+  // The listed children's definitions, by name, for the SDK block of the description.
+  std::map<std::string, PtcSdkTool> child_schemas_;
   std::vector<std::string> direct_only_names_;
   const std::atomic<bool>* cancel_ = nullptr;
   const std::optional<std::int64_t>* turn_deadline_ms_ = nullptr;
@@ -1277,6 +1309,11 @@ std::unique_ptr<agent_core::Tool> MakeRunCodeTool(
                                        turn_deadline_ms, std::move(write_artifact),
                                        std::move(now_ms), std::move(store),
                                        std::move(script_roots));
+}
+
+void SetRunCodeChildSchemas(agent_core::Tool& run_code,
+                            const std::vector<agent_core::ToolDefinition>& children) {
+  if (auto* tool = dynamic_cast<RunCodeTool*>(&run_code)) tool->SetChildSchemas(children);
 }
 
 }  // namespace mcode::agent_tools

@@ -170,6 +170,11 @@ class Server {
   // failed through assignments_->FinishRun (which frees its slot, may start the next queued task and
   // retries a failed write), then hands the final answer to assignment_reports_ with retries.
   void RunAssignment(agent_modules::bunny::AssignmentRecord record);
+  // Called with +1 when a permission request starts blocking a Session and -1 when it is answered.
+  // It moves the task whose run lives in that Session: running -> waiting_approval on the 0->1 edge
+  // of pending_permissions, waiting_approval -> running on the 1->0 edge. It changes the counter
+  // itself, under permission_mutex_, and never throws: a failed move is a warning.
+  void PermissionPendingChanged(SessionState& session, int delta);
   // Waits until no assignment thread is left, including the ones a finishing run started.
   void JoinAssignmentRuns();
   // The DeliverFn of assignment_reports_: appends the combined report to the coordinator's ledger.
@@ -282,6 +287,13 @@ class Server {
   bool runs_enabled_ = false;
   std::vector<agent_modules::bunny::AssignmentRecord> deferred_runs_;
   std::vector<std::thread> run_threads_;
+  // Permission waits of assignments. assignment_run_sessions_ maps the Session of each live
+  // assignment run to its assignment id (RunAssignment adds and removes it). permission_mutex_
+  // guards it, and serializes every change of a Session's pending_permissions with the move that
+  // change calls for, so the moves reach the queue in the order the changes happened. It is taken
+  // before the queue's mutex, never after it, and never while a session's state_mutex is held.
+  std::mutex permission_mutex_;
+  std::map<std::string, std::string> assignment_run_sessions_;
 };
 
 // True unless `<data_dir>/config.yaml` sets `threadGoal: false`

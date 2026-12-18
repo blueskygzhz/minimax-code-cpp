@@ -2213,6 +2213,13 @@ void Server::RunAssignment(agent_modules::bunny::AssignmentRecord record) {
   // ApplyChildModel picks the Turn's model from this role: subagentModel, else the assigner's model.
   spec.agent_name = kAssignmentRole;
 
+  // A permission request this Turn makes moves the task to waiting_approval
+  // (PermissionPendingChanged). Registered before the Turn can ask, removed once it has returned.
+  {
+    std::lock_guard<std::mutex> lock(permission_mutex_);
+    assignment_run_sessions_[record.session_id] = record.assignment_id;
+  }
+
   agent_modules::subagent::ChildOutcome outcome;
   try {
     // A task Session this process has not attached (a queued task that starts after a restart) is
@@ -2225,6 +2232,10 @@ void Server::RunAssignment(agent_modules::bunny::AssignmentRecord record) {
   } catch (const std::exception& failure) {
     outcome.status = agent_modules::subagent::AgentStatus::kFailed;
     outcome.error_message = failure.what();
+  }
+  {
+    std::lock_guard<std::mutex> lock(permission_mutex_);
+    assignment_run_sessions_.erase(record.session_id);
   }
 
   // FinishRun frees the slot and starts the next queued task, if any. It retries a failed write
@@ -2458,6 +2469,51 @@ std::string Server::RootSessionId(const std::string& session_id) const {
   return current;
 }
 
+void Server::PermissionPendingChanged(SessionState& session, int delta) {
+  // Called from a destructor, so nothing here may throw.
+  try {
+    std::lock_guard<std::mutex> lock(permission_mutex_);
+    // The counter changes under the lock, so the edges and the moves they call for happen in the
+    // same order on every thread.
+    const int before = session.pending_permissions.fetch_add(delta);
+    const bool rising = delta > 0 && before == 0;
+    const bool falling = delta < 0 && before == 1;
+    if (!rising && !falling) return;
+
+    const auto run = assignment_run_sessions_.find(session.session_id);
+    if (run == assignment_run_sessions_.end()) return;
+    const std::string assignment_id = run->second;
+
+    // Only a running task moves out to waiting_approval, and only a waiting one moves back. Any
+    // other state (a task already ended) is left alone.
+    const agent_modules::bunny::AssignmentState from =
+        rising ? agent_modules::bunny::AssignmentState::kRunning
+               : agent_modules::bunny::AssignmentState::kWaitingApproval;
+    const agent_modules::bunny::AssignmentState to =
+        rising ? agent_modules::bunny::AssignmentState::kWaitingApproval
+               : agent_modules::bunny::AssignmentState::kRunning;
+    agent_modules::bunny::AssignmentView view;
+    shared::Error failure;
+    if (!assignments_->Get(assignment_id, view, failure)) {
+      std::cerr << "warning: cannot read assignment " << assignment_id
+                << " for a permission wait: " << failure.message << "\n";
+      return;
+    }
+    if (view.record.state != from) return;
+    // Transition may start the queue's next task. That start only takes runs_mutex_ and starts a
+    // thread (StartAssignmentRun), so no lock is taken here in the opposite order.
+    agent_modules::bunny::AssignmentRecord moved;
+    if (!assignments_->Transition(assignment_id, to, moved, failure)) {
+      std::cerr << "warning: assignment " << assignment_id << " could not move to "
+                << agent_modules::bunny::AssignmentStateName(to) << " for a permission wait: "
+                << failure.message << "\n";
+    }
+  } catch (const std::exception& error) {
+    std::cerr << "warning: a permission wait of session " << session.session_id
+              << " was not recorded on its assignment: " << error.what() << "\n";
+  }
+}
+
 bool Server::RequestPermission(const std::shared_ptr<SessionState>& session,
                                const std::string& tool_name,
                                const std::string& tool_description,
@@ -2465,12 +2521,15 @@ bool Server::RequestPermission(const std::shared_ptr<SessionState>& session,
                                std::string& denial) {
   if (session->always_allowed.find(tool_name) != session->always_allowed.end()) return true;
 
-  // A delegated member blocked here reads as waiting, not running.
-  session->pending_permissions.fetch_add(1);
+  // A delegated member blocked here reads as waiting, not running. An assignment whose run lives in
+  // this Session also reads as waiting_approval until the request is answered (see
+  // PermissionPendingChanged). The -1 runs on every return below, after the answer is known.
+  PermissionPendingChanged(*session, +1);
   struct PendingDec {
-    std::atomic<int>& counter;
-    ~PendingDec() { counter.fetch_sub(1); }
-  } pending_dec{session->pending_permissions};
+    Server& server;
+    SessionState& session;
+    ~PendingDec() { server.PermissionPendingChanged(session, -1); }
+  } pending_dec{*this, *session};
 
   const std::string tool_call_id = "permission:" + shared::NewUuid().substr(0, 8);
   // Unlike the TUI's pending-permission event, this ACP authorize contract has

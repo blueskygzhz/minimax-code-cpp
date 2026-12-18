@@ -26,7 +26,8 @@ constexpr std::array<State, 7> kAllStates = {
     State::kCompleted,     State::kFailed,   State::kCancelled,
 };
 
-// The only transitions the state machine allows.
+// The only transitions the state machine allows. A waiting task fails when its process stops (the
+// restart), so waiting_answer and waiting_approval -> failed are allowed too.
 const std::set<std::pair<State, State>> kAllowedEdges = {
     {State::kQueued, State::kRunning},
     {State::kQueued, State::kCancelled},
@@ -36,7 +37,9 @@ const std::set<std::pair<State, State>> kAllowedEdges = {
     {State::kRunning, State::kFailed},
     {State::kRunning, State::kCancelled},
     {State::kWaitingAnswer, State::kRunning},
+    {State::kWaitingAnswer, State::kFailed},
     {State::kWaitingApproval, State::kRunning},
+    {State::kWaitingApproval, State::kFailed},
 };
 
 std::string ReadFile(const fs::path& file) {
@@ -203,7 +206,7 @@ TEST_F(AssignmentStoreTest, LegalChainMovesStateAndUpdatedAtOnDiskAndInMemory) {
 }
 
 TEST_F(AssignmentStoreTest, IllegalTransitionsAreRefusedAndRecordFileIsUnchanged) {
-  // Every pair of states: the nine allowed edges move, every other pair is refused with
+  // Every pair of states: the eleven allowed edges move, every other pair is refused with
   // INVALID_TRANSITION and leaves record.json byte for byte as it was.
   AssignmentStore store(root());
   for (State from : kAllStates) {

@@ -28,8 +28,18 @@ int QueuePositionIn(const std::vector<AssignmentRecord>& all, const std::string&
   return -1;
 }
 
-// The assignments this process holds a live run for (see "Live runs" in the header). Process-wide,
-// because every queue of the process reads the same assignments directory.
+bool IsWaiting(AssignmentState state) {
+  return state == AssignmentState::kWaitingAnswer || state == AssignmentState::kWaitingApproval;
+}
+
+bool IsTerminal(AssignmentState state) {
+  return state == AssignmentState::kCompleted || state == AssignmentState::kFailed ||
+         state == AssignmentState::kCancelled;
+}
+
+// The assignments whose run thread this process still has (see "Live runs" in the header). A
+// waiting task keeps its entry: its thread is still here. Process-wide, because every queue of the
+// process reads the same assignments directory.
 std::mutex& LiveRunsMutex() {
   static std::mutex mutex;
   return mutex;
@@ -66,23 +76,29 @@ AssignmentQueue::AssignmentQueue(AssignmentStore& store, int max_active, StartFn
   if (max_active < 1) throw std::invalid_argument("max_active must be at least 1");
 
   std::lock_guard<std::mutex> lock(mutex_);
-  // A running task without a live run in this process is a leftover of a process that stopped: its
-  // run thread is gone and nothing will move it.
+  // A running or waiting task without a live run in this process is a leftover of a process that
+  // stopped: its run thread is gone and nothing will move it. A waiting task's authorization
+  // channel went with that process too, so it is failed like a running one.
   for (const AssignmentRecord& record : store_.ListAll()) {
-    if (record.state != AssignmentState::kRunning || IsLiveRun(record.assignment_id)) continue;
+    const bool running = record.state == AssignmentState::kRunning;
+    if ((!running && !IsWaiting(record.state)) || IsLiveRun(record.assignment_id)) continue;
+    const std::string was =
+        running ? "was running" : std::string("was ") + AssignmentStateName(record.state);
     AssignmentRecord ended;
     shared::Error failure;
     if (store_.Transition(record.assignment_id, AssignmentState::kFailed, ended, failure,
                           kInterruptedByRestart)) {
       interrupted_on_start_.push_back({record.assignment_id, record.assigner_session_id});
-      warnings_.push_back("assignment " + record.assignment_id +
-                          " was running when the process stopped; interrupted by restart: marked "
-                          "failed and its slot released");
+      warnings_.push_back("assignment " + record.assignment_id + " " + was +
+                          " when the process stopped; interrupted by restart: marked "
+                          "failed" +
+                          (running ? " and its slot released" : ""));
     } else {
-      warnings_.push_back("assignment " + record.assignment_id +
-                          " was running when the process stopped and is interrupted by restart, "
+      warnings_.push_back("assignment " + record.assignment_id + " " + was +
+                          " when the process stopped and is interrupted by restart, "
                           "but it could not be marked failed (" +
-                          failure.message + "); it keeps its slot");
+                          failure.message + "); it keeps " +
+                          (running ? "its slot" : "its state"));
     }
   }
 
@@ -202,10 +218,12 @@ bool AssignmentQueue::TransitionLocked(const std::string& assignment_id, Assignm
     return false;
   }
   if (!store_.Transition(assignment_id, to, out, error)) return false;
-  if (to == AssignmentState::kRunning) {
-    HoldRun(assignment_id);
-  } else {
+  // A waiting task keeps its live run: its thread is still in this process and resumes it. Only an
+  // end releases it (the slot is counted from the state, not from this set).
+  if (IsTerminal(to)) {
     ReleaseRun(assignment_id);
+  } else {
+    HoldRun(assignment_id);
   }
   StartPendingLocked();
   return true;

@@ -1003,9 +1003,21 @@ RunOutcome TurnService::Run(const TurnRequest& request, const ac::TurnEvents& ev
     std::vector<std::filesystem::path> script_roots(config_.ptc_scripts.begin(),
                                                     config_.ptc_scripts.end());
     script_roots.push_back(ptc_scripts_dir);
+    // The listed children's definitions, for the SDK block of run_code's description. Taken before
+    // the children are hidden from the model: hiding changes visibility, not the definition.
+    std::vector<agent_core::ToolDefinition> child_definitions;
+    for (agent_core::Tool* tool : tools.All()) {
+      const agent_core::ToolDefinition& definition = tool->Definition();
+      if (definition.name == "run_code") continue;
+      if (agent_tools::IsPtcDirectOnlyToolName(definition.name)) continue;
+      child_definitions.push_back(definition);
+    }
     tools.Add(agent_tools::MakeRunCodeTool(request.workspace, std::move(child_names), cancel,
                                            &ptc_turn_deadline_ms, run_code_artifact, nullptr,
                                            ptc_store, std::move(script_roots)));
+    if (agent_core::Tool* run_code = tools.Find("run_code")) {
+      agent_tools::SetRunCodeChildSchemas(*run_code, child_definitions);
+    }
   }
   // Built once the Turn's tools are known: the PTC section names this Turn's built-in children.
   prompt_options.ptc_section = ptc_prompt_section;

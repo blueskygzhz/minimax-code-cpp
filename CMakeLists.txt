@@ -93,6 +93,7 @@ add_library(mcode_core STATIC
   src/agent-tools/builtin_tools.cc
   src/agent-tools/fs_util.cc
   src/agent-tools/permission.cc
+  src/agent-tools/ptc_sdk.cc
   src/agent-tools/ptc_tool.cc
   src/agent-tools/ptc_return_value.cc
   src/agent-tools/ptc_scheduler.cc

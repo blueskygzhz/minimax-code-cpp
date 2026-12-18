@@ -234,14 +234,9 @@ TEST_F(AssignmentReliabilityTest, B1_DeliveryRefusedTwiceThenAcceptedIsDelivered
       Instant(5));
 
   shared::Error error;
-  // The completion event is accepted; the refused delivery keeps the report awaiting.
+  // The completion event retries the refused delivery under the policy: the third attempt is
+  // accepted within the same call, so the report is settled at once.
   EXPECT_TRUE(service.OnAssignmentFinishedWithRetry(id, "final", error)) << error.message;
-  EXPECT_EQ(calls, 1);
-  EXPECT_EQ(service.AwaitingCount(kParent), 1u);
-  service.Flush();
-  EXPECT_EQ(calls, 2);
-  EXPECT_EQ(service.AwaitingCount(kParent), 1u);
-  service.Flush();
   EXPECT_EQ(calls, 3);
   EXPECT_EQ(service.AwaitingCount(kParent), 0u);
   EXPECT_TRUE(service.IsSettled(id));
@@ -254,7 +249,7 @@ TEST_F(AssignmentReliabilityTest, B1_DeliveryRefusedTwiceThenAcceptedIsDelivered
   EXPECT_TRUE(service.OnAssignmentFinishedWithRetry(id, "final", error)) << error.message;
   service.Flush();
   EXPECT_EQ(calls, 3);
-  EXPECT_EQ(service.warnings().size(), 2u);  // one per refused delivery
+  EXPECT_TRUE(service.warnings().empty());
 }
 
 // B1 (store): the report cannot be stored twice in a row, then it can. The retry adds it once,

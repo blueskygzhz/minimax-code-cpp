@@ -42,7 +42,7 @@ const char* AssignmentStateName(AssignmentState state);
 // Whether a record may move from `from` to `to`:
 //   queued -> running | cancelled
 //   running -> waiting_answer | waiting_approval | completed | failed | cancelled
-//   waiting_answer | waiting_approval -> running
+//   waiting_answer | waiting_approval -> running | failed
 // completed, failed and cancelled are terminal.
 bool CanTransition(AssignmentState from, AssignmentState to);
 

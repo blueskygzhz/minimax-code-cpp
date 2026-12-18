@@ -530,7 +530,9 @@ bool CanTransition(AssignmentState from, AssignmentState to) {
              to == AssignmentState::kCancelled;
     case AssignmentState::kWaitingAnswer:
     case AssignmentState::kWaitingApproval:
-      return to == AssignmentState::kRunning;
+      // failed is the way out when the process that waits stops: the channel the sub-Turn waits on
+      // goes with the process, so the task cannot resume and the restart fails it.
+      return to == AssignmentState::kRunning || to == AssignmentState::kFailed;
     case AssignmentState::kCompleted:
     case AssignmentState::kFailed:
     case AssignmentState::kCancelled:

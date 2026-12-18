@@ -114,7 +114,7 @@ bool AssignmentReportService::OnAssignmentFinished(const std::string& assignment
   const auto known = index_.find(assignment_id);
   if (known != index_.end()) {
     // Already in a batch: only the delivery is retried.
-    DeliverLocked(lock, entries_[known->second].assigner_session_id);
+    DeliverLocked(lock, entries_[known->second].assigner_session_id, true);
     return true;
   }
 
@@ -128,7 +128,7 @@ bool AssignmentReportService::OnAssignmentFinished(const std::string& assignment
     error = Fail("STORAGE_ERROR", message);
     return false;
   }
-  DeliverLocked(lock, record.assigner_session_id);
+  DeliverLocked(lock, record.assigner_session_id, true);
   return true;
 }
 
@@ -162,7 +162,7 @@ void AssignmentReportService::SetCoordinatorBusy(const std::string& assigner_ses
     return;
   }
   busy_.erase(assigner_session_id);
-  DeliverLocked(lock, assigner_session_id);
+  DeliverLocked(lock, assigner_session_id, false);
 }
 
 void AssignmentReportService::Flush() {
@@ -176,7 +176,7 @@ void AssignmentReportService::Flush() {
       coordinators.push_back(entry.assigner_session_id);
     }
   }
-  for (const std::string& assigner : coordinators) DeliverLocked(lock, assigner);
+  for (const std::string& assigner : coordinators) DeliverLocked(lock, assigner, false);
 }
 
 std::size_t AssignmentReportService::AwaitingCount(const std::string& assigner_session_id) const {
@@ -200,9 +200,18 @@ std::vector<std::string> AssignmentReportService::warnings() const {
 }
 
 void AssignmentReportService::DeliverLocked(std::unique_lock<std::mutex>& lock,
-                                            const std::string& assigner_session_id) {
-  while (usable_ && busy_.count(assigner_session_id) == 0 &&
-         delivering_.count(assigner_session_id) == 0) {
+                                            std::string assigner_session_id, bool retry_refused) {
+  // Taken by value: the lock is released below, and entries_ may grow meanwhile.
+  if (!usable_ || busy_.count(assigner_session_id) > 0 ||
+      delivering_.count(assigner_session_id) > 0) {
+    return;
+  }
+  // The mark stays set through the pauses, so another caller for this coordinator returns at once
+  // and this loop picks up whatever is awaiting after each pause.
+  delivering_.insert(assigner_session_id);
+  // Refused attempts in a row for the batch being delivered.
+  std::size_t refusals = 0;
+  while (usable_ && busy_.count(assigner_session_id) == 0) {
     // Entries are only ever appended, so the indexes taken here stay valid while the lock is
     // released for the callback.
     std::vector<std::size_t> batch;
@@ -214,26 +223,45 @@ void AssignmentReportService::DeliverLocked(std::unique_lock<std::mutex>& lock,
       if (!combined.empty()) combined += "\n";
       combined += entry.text;
     }
-    if (batch.empty()) return;
+    if (batch.empty()) break;
 
-    delivering_.insert(assigner_session_id);
     lock.unlock();
     bool delivered = false;
+    // A throw is not a refusal: it is reported once and not retried.
+    bool threw = false;
     std::string failure;
     try {
       delivered = deliver_(assigner_session_id, combined);
     } catch (const std::exception& e) {
+      threw = true;
       failure = std::string(": ") + e.what();
     } catch (...) {
+      threw = true;
       failure = ": unknown exception";
     }
     lock.lock();
-    delivering_.erase(assigner_session_id);
+
     if (!delivered) {
-      warnings_.push_back("delivery to " + assigner_session_id + " failed; " +
-                          std::to_string(batch.size()) + " report(s) stay awaiting" + failure);
-      return;
+      if (retry_refused && !threw && refusals < retry_.pauses.size()) {
+        // Paused without mutex_, so other coordinators and SetCoordinatorBusy are not held up.
+        const std::chrono::milliseconds delay = retry_.pauses[refusals];
+        ++refusals;
+        lock.unlock();
+        retry_.pause(delay);
+        lock.lock();
+        continue;
+      }
+      std::string ids;
+      for (const std::size_t i : batch) {
+        if (!ids.empty()) ids += ", ";
+        ids += entries_[i].assignment_id;
+      }
+      warnings_.push_back("delivery to " + assigner_session_id + " failed after " +
+                          std::to_string(refusals + 1) + " attempt(s); report(s) of assignment(s) " +
+                          ids + " stay awaiting" + failure);
+      break;
     }
+    refusals = 0;
     for (const std::size_t i : batch) entries_[i].settled = true;
     std::string message;
     if (!SaveLocked(message)) {
@@ -242,6 +270,7 @@ void AssignmentReportService::DeliverLocked(std::unique_lock<std::mutex>& lock,
                           " are not marked settled on disk: " + message);
     }
   }
+  delivering_.erase(assigner_session_id);
 }
 
 bool AssignmentReportService::SaveLocked(std::string& error) const {

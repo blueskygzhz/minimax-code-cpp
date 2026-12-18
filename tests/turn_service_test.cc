@@ -266,6 +266,28 @@ TEST_F(TurnServiceTest, PtcTurnSendsThePtcSectionAndOnlyRunCodeAndDirectTools) {
   EXPECT_EQ(prompt.find("Use `read`, `grep`, and `glob`"), std::string::npos);
   EXPECT_LT(prompt.find("# Tool calls in this turn (PTC)"), prompt.find("# Environment"));
 
+  // The run_code description the model reads carries the child SDK: read's arguments are declared
+  // with their schema descriptions, as the reference's declare const tools block prints them.
+  // Known gap: the members come out in key order (limit, offset, path), not the declaration order
+  // the reference prints (path, offset, limit), because the tool schemas are plain json.
+  const agent_runtime::ToolSpec* run_code = nullptr;
+  for (const agent_runtime::ToolSpec& spec : (*contexts)[0].tools) {
+    if (spec.name == "run_code") run_code = &spec;
+  }
+  ASSERT_NE(run_code, nullptr);
+  EXPECT_NE(run_code->description.find("declare const tools: {\n"), std::string::npos)
+      << run_code->description;
+  EXPECT_NE(run_code->description.find("  \"read\": (args: {\n"), std::string::npos)
+      << run_code->description;
+  EXPECT_NE(run_code->description.find("    \"path\": string; // "
+                                       "Workspace-relative or absolute local file path.\n"),
+            std::string::npos)
+      << run_code->description;
+  EXPECT_NE(run_code->description.find("    \"offset\"?: number; // Starting line for text files "
+                                       "(1-indexed).\n"),
+            std::string::npos)
+      << run_code->description;
+
   std::set<std::string> names;
   for (const agent_runtime::ToolSpec& spec : (*contexts)[0].tools) names.insert(spec.name);
   EXPECT_EQ(names.count("run_code"), 1u);
